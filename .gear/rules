@@ -1,0 +1,4 @@
+tar: @version@:.
+tar: .gear/vendor name=vendor
+spec: .gear/rustdesk-server.spec
+copy?: .gear/*.patch

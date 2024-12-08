@@ -1,0 +1,3 @@
+[remote "upstream"]
+	url = https://github.com/rustdesk/rustdesk-server
+	fetch = +refs/heads/*:refs/remotes/upstream/*
