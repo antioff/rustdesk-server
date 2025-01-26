@@ -1,4 +1,5 @@
 tar: @version@:.
-tar: .gear/vendor name=vendor
+tar: vendor name=vendor
+tar: hbb_common name=hbb_common
+copy?: patches/*.patch
 spec: .gear/rustdesk-server.spec
-copy?: .gear/*.patch
