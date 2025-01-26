@@ -1,10 +1,8 @@
 #[cfg(feature = "async")]
 use {
-    crate::util::{eprint_err, ASYNC_FLUSH, ASYNC_SHUTDOWN, ERRCODE},
-    crossbeam::{
-        channel::{self, SendError, Sender},
-        queue::ArrayQueue,
-    },
+    crate::util::{eprint_err, ErrorCode, ASYNC_FLUSH, ASYNC_SHUTDOWN},
+    crossbeam_channel::{self, SendError, Sender},
+    crossbeam_queue::ArrayQueue,
 };
 
 use {
@@ -52,12 +50,11 @@ struct AsyncHandle {
 impl AsyncHandle {
     fn new(
         stdstream: StdStream,
-        _bufsize: usize,
         pool_capa: usize,
         msg_capa: usize,
         #[cfg(test)] validation_buffer: &Arc<Mutex<Cursor<Vec<u8>>>>,
     ) -> Self {
-        let (sender, receiver) = channel::unbounded::<Vec<u8>>();
+        let (sender, receiver) = crossbeam_channel::unbounded::<Vec<u8>>();
         let a_pool = Arc::new(ArrayQueue::new(pool_capa));
 
         let mo_thread_handle = crate::threads::start_async_stdwriter(
@@ -107,7 +104,6 @@ impl StdWriter {
             }
             #[cfg(feature = "async")]
             EffectiveWriteMode::AsyncWith {
-                bufsize,
                 pool_capa,
                 message_capa,
                 flush_interval,
@@ -119,7 +115,6 @@ impl StdWriter {
                 );
                 InnerStdWriter::Async(AsyncHandle::new(
                     stdstream,
-                    bufsize,
                     pool_capa,
                     message_capa,
                     #[cfg(test)]
@@ -150,8 +145,8 @@ impl LogWriter for StdWriter {
                     Some(&self.validation_buffer),
                 )
             }
-            InnerStdWriter::Buffered(mbuf_w) => {
-                let mut w = mbuf_w.lock().map_err(|_e| io_err("Poison"))?;
+            InnerStdWriter::Buffered(m_w) => {
+                let mut w = m_w.lock().map_err(|_e| io_err("Poison"))?;
                 write_buffered(
                     self.format,
                     now,
@@ -165,10 +160,10 @@ impl LogWriter for StdWriter {
             InnerStdWriter::Async(handle) => {
                 let mut buffer = handle.pop_buffer();
                 (self.format)(&mut buffer, now, record)
-                    .unwrap_or_else(|e| eprint_err(ERRCODE::Format, "formatting failed", &e));
+                    .unwrap_or_else(|e| eprint_err(ErrorCode::Format, "formatting failed", &e));
                 buffer
                     .write_all(b"\n")
-                    .unwrap_or_else(|e| eprint_err(ERRCODE::Write, "writing failed", &e));
+                    .unwrap_or_else(|e| eprint_err(ErrorCode::Write, "writing failed", &e));
                 handle.send(buffer).map_err(|_e| io_err("Send"))?;
                 Ok(())
             }
@@ -182,8 +177,8 @@ impl LogWriter for StdWriter {
                 let mut w = stdstream.lock();
                 w.flush()
             }
-            InnerStdWriter::Buffered(mbuf_w) => {
-                let mut w = mbuf_w.lock().map_err(|_e| io_err("Poison"))?;
+            InnerStdWriter::Buffered(m_w) => {
+                let mut w = m_w.lock().map_err(|_e| io_err("Poison"))?;
                 w.flush()
             }
             #[cfg(feature = "async")]
@@ -208,9 +203,10 @@ impl LogWriter for StdWriter {
         }
     }
 
-    #[allow(unused_variables)]
+    #[cfg(not(test))]
+    fn validate_logs(&self, _expected: &[(&'static str, &'static str, &'static str)]) {}
+    #[cfg(test)]
     fn validate_logs(&self, expected: &[(&'static str, &'static str, &'static str)]) {
-        #[cfg(test)]
         {
             use std::io::BufRead;
             let write_cursor = self.validation_buffer.lock().unwrap();
@@ -219,17 +215,13 @@ impl LogWriter for StdWriter {
             for tuple in expected {
                 buf.clear();
                 reader.read_line(&mut buf).unwrap();
-                assert!(buf.contains(&tuple.0), "Did not find tuple.0 = {}", tuple.0);
-                assert!(buf.contains(&tuple.1), "Did not find tuple.1 = {}", tuple.1);
-                assert!(buf.contains(&tuple.2), "Did not find tuple.2 = {}", tuple.2);
+                assert!(buf.contains(tuple.0), "Did not find tuple.0 = {}", tuple.0);
+                assert!(buf.contains(tuple.1), "Did not find tuple.1 = {}", tuple.1);
+                assert!(buf.contains(tuple.2), "Did not find tuple.2 = {}", tuple.2);
             }
             buf.clear();
             reader.read_line(&mut buf).unwrap();
-            assert!(
-                buf.is_empty(),
-                "Found more log lines than expected: {} ",
-                buf
-            );
+            assert!(buf.is_empty(), "Found more log lines than expected: {buf} ",);
         }
     }
 }

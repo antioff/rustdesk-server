@@ -20,14 +20,16 @@ const NO_OF_THREADS: usize = 5;
 const NO_OF_LOGLINES_PER_THREAD: usize = 20_000;
 const ROTATE_OVER_SIZE: u64 = 800_000;
 
+// we use a special log line format that starts with a special string so that it is easier to
+// verify that all log lines are written correctly
 #[test]
 fn multi_threaded() {
-    // we use a special log line format that starts with a special string so that it is easier to
-    // verify that all log lines are written correctly
+    test_utils::wait_for_start_of_second();
     let directory = test_utils::dir();
     {
+        let _logger;
         let _stopwatch = test_utils::Stopwatch::default();
-        let _logger = Logger::try_with_str("debug")
+        _logger = Logger::try_with_str("debug")
             .unwrap()
             .log_to_file(
                 FileSpec::default()
@@ -46,7 +48,7 @@ fn multi_threaded() {
                 std::num::NonZeroUsize::new(22).unwrap(),
             )))
             .start()
-            .unwrap_or_else(|e| panic!("Logger initialization failed with {}", e));
+            .unwrap_or_else(|e| panic!("Logger initialization failed with {e}"));
         info!("create a huge number of log lines, but deduplicate them");
 
         wait_for_workers_to_close(start_worker_threads(NO_OF_THREADS));
@@ -87,7 +89,7 @@ fn wait_for_workers_to_close(worker_handles: Vec<JoinHandle<u8>>) {
     for worker_handle in worker_handles {
         worker_handle
             .join()
-            .unwrap_or_else(|e| panic!("Joining worker thread failed: {:?}", e));
+            .unwrap_or_else(|e| panic!("Joining worker thread failed: {e:?}"));
     }
     trace!("All worker threads joined.");
 }
@@ -131,7 +133,8 @@ impl LogLineFilter for DedupWriter {
         log_line_writer: &dyn LogLineWriter,
     ) -> std::io::Result<()> {
         let mut deduper = self.deduper.lock().unwrap();
-        match deduper.dedup(record) {
+        let dedup_action = deduper.dedup(record);
+        match dedup_action {
             DedupAction::Allow => {
                 // Just log
                 log_line_writer.write(now, record)
@@ -165,7 +168,7 @@ impl LogLineFilter for DedupWriter {
                         .line(Some(line!()))
                         .module_path_static(Some("flexi_logger"))
                         .target("flexi_logger")
-                        .args(format_args!("last record was skipped {} times", skipped))
+                        .args(format_args!("last record was skipped {skipped} times"))
                         .build(),
                 )?;
                 // Log new record
@@ -185,7 +188,7 @@ struct Deduper {
 }
 
 /// Action to be performed for some record.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Eq)]
 enum DedupAction {
     /// The record should be allowed and logged normally.
     Allow,
@@ -274,18 +277,15 @@ fn verify_logs(directory: &str) {
     // read all files
     let pattern = String::from(directory).add("/*");
     let globresults = match glob(&pattern) {
-        Err(e) => panic!(
-            "Is this ({}) really a directory? Listing failed with {}",
-            pattern, e
-        ),
+        Err(e) => panic!("Is this ({pattern}) really a directory? Listing failed with {e}"),
         Ok(globresults) => globresults,
     };
     let mut no_of_log_files = 0;
     let mut line_count = 0_usize;
     for globresult in globresults {
-        let pathbuf = globresult.unwrap_or_else(|e| panic!("Ups - error occured: {}", e));
+        let pathbuf = globresult.unwrap_or_else(|e| panic!("Ups - error occured: {e}"));
         let f = File::open(&pathbuf)
-            .unwrap_or_else(|e| panic!("Cannot open file {:?} due to {}", pathbuf, e));
+            .unwrap_or_else(|e| panic!("Cannot open file {pathbuf:?} due to {e}"));
         no_of_log_files += 1;
         let mut reader = BufReader::new(f);
         let mut buffer = String::new();
@@ -293,14 +293,13 @@ fn verify_logs(directory: &str) {
             if buffer.starts_with("XXXXX") {
                 line_count += 1;
             } else {
-                panic!("irregular line in log file {:?}: \"{}\"", pathbuf, buffer);
+                panic!("irregular line in log file {pathbuf:?}: \"{buffer}\"");
             }
             buffer.clear();
         }
     }
-    assert_eq!(line_count, 25);
+    assert_eq!(line_count, 27);
     println!(
-        "Found {} log lines from {} threads in {} files",
-        line_count, NO_OF_THREADS, no_of_log_files
+        "Found {line_count} log lines from {NO_OF_THREADS} threads in {no_of_log_files} files"
     );
 }

@@ -11,28 +11,53 @@
 
 [package]
 edition = "2018"
+rust-version = "1.64"
 name = "zstd-sys"
-version = "1.6.2+zstd.1.5.1"
+version = "2.0.13+zstd.1.5.6"
 authors = ["Alexandre Bury <alexandre.bury@gmail.com>"]
 build = "build.rs"
 links = "zstd"
-include = ["/LICENSE", "/*.*", "/src/", "/zstd/LICENSE", "/zstd/COPYING", "/zstd/lib/**/*.c", "/zstd/lib/**/*.h", "/zstd/lib/**/*.S"]
+include = [
+    "/LICENSE*",
+    "!/*.sh",
+    "/build.rs",
+    "/*.h",
+    "/src/",
+    "/wasm-shim/**/*.h",
+    "/zstd/LICENSE",
+    "/zstd/COPYING",
+    "/zstd/lib/**/*.c",
+    "/zstd/lib/**/*.h",
+    "/zstd/lib/**/*.S",
+]
 description = "Low-level bindings for the zstd compression library."
 readme = "Readme.md"
-keywords = ["zstd", "zstandard", "compression"]
-categories = ["api-bindings", "compression"]
+keywords = [
+    "zstd",
+    "zstandard",
+    "compression",
+]
+categories = [
+    "api-bindings",
+    "compression",
+]
 license = "MIT/Apache-2.0"
 repository = "https://github.com/gyscos/zstd-rs"
+
 [package.metadata.docs.rs]
 features = ["experimental"]
 
 [lib]
 doctest = false
-[dependencies.libc]
-version = "0.2.45"
+
 [build-dependencies.bindgen]
-version = "0.59"
+version = "0.69"
+features = [
+    "runtime",
+    "which-rustfmt",
+]
 optional = true
+default-features = false
 
 [build-dependencies.cc]
 version = "1.0.45"
@@ -40,15 +65,22 @@ features = ["parallel"]
 
 [build-dependencies.pkg-config]
 version = "0.3"
-optional = true
 
 [features]
 debug = []
-default = ["legacy"]
+default = [
+    "legacy",
+    "zdict_builder",
+]
 experimental = []
+fat-lto = []
 legacy = []
 no_asm = []
+no_wasm_shim = []
 non-cargo = []
+pkg-config = []
 std = []
 thin = []
+thin-lto = []
+zdict_builder = []
 zstdmt = []

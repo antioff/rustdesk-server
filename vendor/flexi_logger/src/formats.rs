@@ -1,15 +1,11 @@
 use crate::DeferredNow;
-#[cfg(feature = "colors")]
-use ansi_term::{Color, Style};
 use log::Record;
+#[cfg(feature = "colors")]
+use nu_ansi_term::{Color, Style};
 use std::thread;
-use time::{format_description::FormatItem, macros::format_description};
 
-/// Precompiled version of the time stamp format that is used by the provided format functions.
-pub const TS_DASHES_BLANK_COLONS_DOT_BLANK: &[FormatItem<'static>] = format_description!(
-    "[year]-[month]-[day] [hour]:[minute]:[second].[subsecond digits:6] \
-        [offset_hour sign:mandatory]:[offset_minute]"
-);
+/// Time stamp format that is used by the provided format functions.
+pub const TS_DASHES_BLANK_COLONS_DOT_BLANK: &str = "%Y-%m-%d %H:%M:%S%.6f %:z";
 
 /// A logline-formatter that produces log lines like <br>
 /// ```INFO [my_prog::some_submodule] Task successfully read from conf.json```
@@ -31,13 +27,12 @@ pub fn default_format(
     )
 }
 
-#[allow(clippy::doc_markdown)]
 /// A colored version of the logline-formatter `default_format`
 /// that produces log lines like <br>
-/// <code><span style="color:red">ERROR</span> &#91;my_prog::some_submodule&#93; <span
+/// <code><span style="color:red">ERROR</span> &#91;`my_prog::some_submodule`&#93; <span
 /// style="color:red">File not found</span></code>
 ///
-/// See method [style](crate::style) if you want to influence coloring.
+/// See method `[style](crate::style)` if you want to influence coloring.
 ///
 /// # Errors
 ///
@@ -101,7 +96,7 @@ pub fn colored_opt_format(
     write!(
         w,
         "[{}] {} [{}:{}] {}",
-        style(level).paint(now.format(TS_DASHES_BLANK_COLONS_DOT_BLANK)),
+        style(level).paint(now.format(TS_DASHES_BLANK_COLONS_DOT_BLANK).to_string()),
         style(level).paint(level.to_string()),
         record.file().unwrap_or("<unnamed>"),
         record.line().unwrap_or(0),
@@ -153,7 +148,7 @@ pub fn colored_detailed_format(
     write!(
         w,
         "[{}] {} [{}] {}:{}: {}",
-        style(level).paint(now.format(TS_DASHES_BLANK_COLONS_DOT_BLANK)),
+        style(level).paint(now.format(TS_DASHES_BLANK_COLONS_DOT_BLANK).to_string()),
         style(level).paint(record.level().to_string()),
         record.module_path().unwrap_or("<unnamed>"),
         record.file().unwrap_or("<unnamed>"),
@@ -178,7 +173,7 @@ pub fn with_thread(
 ) -> Result<(), std::io::Error> {
     write!(
         w,
-        "[{}] T[{:?}] {} [{}:{}] {}",
+        "[{}] T[{}] {} [{}:{}] {}",
         now.format(TS_DASHES_BLANK_COLONS_DOT_BLANK),
         thread::current().name().unwrap_or("<unnamed>"),
         record.level(),
@@ -205,8 +200,8 @@ pub fn colored_with_thread(
     let level = record.level();
     write!(
         w,
-        "[{}] T[{:?}] {} [{}:{}] {}",
-        style(level).paint(now.format(TS_DASHES_BLANK_COLONS_DOT_BLANK)),
+        "[{}] T[{}] {} [{}:{}] {}",
+        style(level).paint(now.format(TS_DASHES_BLANK_COLONS_DOT_BLANK).to_string()),
         style(level).paint(thread::current().name().unwrap_or("<unnamed>")),
         style(level).paint(level.to_string()),
         record.file().unwrap_or("<unnamed>"),
@@ -272,8 +267,8 @@ struct Palette {
 impl Palette {
     fn default() -> Palette {
         Palette {
-            error: Style::default().fg(Color::Fixed(196)).bold(),
-            warn: Style::default().fg(Color::Fixed(208)).bold(),
+            error: Style::default().fg(Color::Fixed(196)),
+            warn: Style::default().fg(Color::Fixed(208)),
             info: Style::default(),
             debug: Style::default().fg(Color::Fixed(27)),
             trace: Style::default().fg(Color::Fixed(8)),
@@ -311,8 +306,8 @@ fn parse_style(input: &str) -> Result<Style, std::num::ParseIntError> {
 ///
 /// This is helpful if the output is sometimes piped into other programs, which usually
 /// do not expect color control byte sequences.
-#[cfg_attr(docsrs, doc(cfg(feature = "atty")))]
-#[cfg(feature = "atty")]
+#[cfg_attr(docsrs, doc(cfg(feature = "is-terminal")))]
+#[cfg(feature = "is-terminal")]
 #[derive(Clone, Copy)]
 pub enum AdaptiveFormat {
     /// Chooses between [`default_format`](crate::default_format)
@@ -343,7 +338,7 @@ pub enum AdaptiveFormat {
     Custom(FormatFunction, FormatFunction),
 }
 
-#[cfg(feature = "atty")]
+#[cfg(feature = "is-terminal")]
 impl AdaptiveFormat {
     #[must_use]
     pub(crate) fn format_function(self, is_tty: bool) -> FormatFunction {
@@ -400,3 +395,39 @@ pub type FormatFunction = fn(
     now: &mut DeferredNow,
     record: &Record,
 ) -> Result<(), std::io::Error>;
+
+#[cfg(test)]
+mod test {
+    use crate::DeferredNow;
+
+    #[test]
+    fn test_opt_format() {
+        let mut buf = Vec::<u8>::new();
+        let w = &mut buf;
+        let mut now = DeferredNow::new();
+
+        let record = log::Record::builder()
+            .file(Some("a"))
+            .line(Some(1))
+            .args(format_args!("test message"))
+            .build();
+
+        super::opt_format(w, &mut now, &record).unwrap();
+        // [2016-01-13 15:25:01.640870 +01:00]
+        assert_eq!(buf[0], b'[');
+        assert_eq!(buf[5], b'-');
+        assert_eq!(buf[8], b'-');
+        assert_eq!(buf[11], b' ');
+        assert_eq!(buf[14], b':');
+        assert_eq!(buf[17], b':');
+        assert_eq!(buf[20], b'.');
+        assert_eq!(buf[27], b' ');
+        assert_eq!(buf[28], b'+');
+        assert_eq!(buf[31], b':');
+        assert_eq!(buf[34], b']');
+
+        let s = String::from_utf8(buf[35..].to_vec()).unwrap();
+        assert_eq!(s.as_str(), " INFO [a:1] test message");
+        println!("s: {s}");
+    }
+}

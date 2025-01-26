@@ -1,82 +1,175 @@
-use core::slice;
+use core::convert::TryInto;
+use core::convert::TryFrom;
 
+#[allow(missing_docs)]
 pub struct Bytes<'a> {
-    slice: &'a [u8],
-    pos: usize
+    start: *const u8,
+    end: *const u8,
+    /// INVARIANT: start <= cursor && cursor <= end
+    cursor: *const u8,
+    phantom: core::marker::PhantomData<&'a ()>,
 }
 
+#[allow(missing_docs)]
 impl<'a> Bytes<'a> {
     #[inline]
     pub fn new(slice: &'a [u8]) -> Bytes<'a> {
+        let start = slice.as_ptr();
+        // SAFETY: obtain pointer to slice end; start points to slice start.
+        let end = unsafe { start.add(slice.len()) };
+        let cursor = start;
         Bytes {
-            slice,
-            pos: 0
+            start,
+            end,
+            cursor,
+            phantom: core::marker::PhantomData,
         }
     }
 
     #[inline]
     pub fn pos(&self) -> usize {
-        self.pos
+        self.cursor as usize - self.start as usize
     }
 
     #[inline]
     pub fn peek(&self) -> Option<u8> {
-        self.slice.get(self.pos).cloned()
+        if self.cursor < self.end {
+            // SAFETY:  bounds checked
+            Some(unsafe { *self.cursor })
+        } else {
+            None
+        }
     }
 
+    #[inline]
+    pub fn peek_ahead(&self, n: usize) -> Option<u8> {
+        // SAFETY: obtain a potentially OOB pointer that is later compared against the `self.end`
+        // pointer.
+        let ptr = self.cursor.wrapping_add(n);
+        if ptr < self.end {
+            // SAFETY: bounds checked pointer dereference is safe
+            Some(unsafe { *ptr })
+        } else {
+            None
+        }
+    }
+    
+    #[inline]
+    pub fn peek_n<'b: 'a, U: TryFrom<&'a [u8]>>(&'b self, n: usize) -> Option<U> {
+        // TODO: once we bump MSRC, use const generics to allow only [u8; N] reads
+        // TODO: drop `n` arg in favour of const
+        // let n = core::mem::size_of::<U>();
+        self.as_ref().get(..n)?.try_into().ok()
+    }
+
+    /// Advance by 1, equivalent to calling `advance(1)`.
+    ///
+    /// # Safety
+    /// 
+    /// Caller must ensure that Bytes hasn't been advanced/bumped by more than [`Bytes::len()`].
     #[inline]
     pub unsafe fn bump(&mut self) {
-        debug_assert!(self.pos < self.slice.len(), "overflow");
-        self.pos += 1;
+        self.advance(1)
     }
 
-    #[allow(unused)]
+    /// Advance cursor by `n`
+    ///
+    /// # Safety
+    /// 
+    /// Caller must ensure that Bytes hasn't been advanced/bumped by more than [`Bytes::len()`].
     #[inline]
     pub unsafe fn advance(&mut self, n: usize) {
-        debug_assert!(self.pos + n <= self.slice.len(), "overflow");
-        self.pos += n;
+        self.cursor = self.cursor.add(n);
+        debug_assert!(self.cursor <= self.end, "overflow");
     }
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.slice.len()
+        self.end as usize - self.cursor as usize
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     #[inline]
     pub fn slice(&mut self) -> &'a [u8] {
-        // not moving position at all, so it's safe
-        unsafe {
-            self.slice_skip(0)
-        }
+        // SAFETY: not moving position at all, so it's safe
+        let slice = unsafe { slice_from_ptr_range(self.start, self.cursor) };
+        self.commit();
+        slice
     }
 
+    // TODO: this is an anti-pattern, should be removed
+    /// Deprecated. Do not use!
+    /// # Safety
+    /// 
+    /// Caller must ensure that `skip` is at most the number of advances (i.e., `bytes.advance(3)`
+    /// implies a skip of at most 3).
     #[inline]
     pub unsafe fn slice_skip(&mut self, skip: usize) -> &'a [u8] {
-        debug_assert!(self.pos >= skip);
-        let head_pos = self.pos - skip;
-        let ptr = self.slice.as_ptr();
-        let head = slice::from_raw_parts(ptr, head_pos);
-        let tail = slice::from_raw_parts(ptr.add(self.pos), self.slice.len() - self.pos);
-        self.pos = 0;
-        self.slice = tail;
+        debug_assert!(self.cursor.sub(skip) >= self.start);
+        let head = slice_from_ptr_range(self.start, self.cursor.sub(skip));
+        self.commit();
         head
+    }
+    
+    #[inline]
+    pub fn commit(&mut self) {
+        self.start = self.cursor
+    }
+
+    /// # Safety
+    /// 
+    /// see [`Bytes::advance`] safety comment.
+    #[inline]
+    pub unsafe fn advance_and_commit(&mut self, n: usize) {
+        self.advance(n);
+        self.commit();
+    }
+    
+    #[inline]
+    pub fn as_ptr(&self) -> *const u8 {
+        self.cursor
     }
 
     #[inline]
-    pub fn next_8<'b>(&'b mut self) -> Option<Bytes8<'b, 'a>> {
-        if self.slice.len() >= self.pos + 8 {
-            Some(Bytes8::new(self))
-        } else {
-            None
-        }
+    pub fn start(&self) -> *const u8 {
+        self.start
+    }
+    
+    #[inline]
+    pub fn end(&self) -> *const u8 {
+        self.end
+    }
+    
+    /// # Safety
+    /// 
+    /// Must ensure invariant `bytes.start() <= ptr && ptr <= bytes.end()`.
+    #[inline]
+    pub unsafe fn set_cursor(&mut self, ptr: *const u8) {
+        debug_assert!(ptr >= self.start);
+        debug_assert!(ptr <= self.end);
+        self.cursor = ptr;
     }
 }
 
 impl<'a> AsRef<[u8]> for Bytes<'a> {
     #[inline]
     fn as_ref(&self) -> &[u8] {
-        &self.slice[self.pos..]
+        // SAFETY: not moving position at all, so it's safe
+        unsafe { slice_from_ptr_range(self.cursor, self.end) }
     }
+}
+
+/// # Safety
+///
+/// Must ensure start and end point to the same memory object to uphold memory safety.
+#[inline]
+unsafe fn slice_from_ptr_range<'a>(start: *const u8, end: *const u8) -> &'a [u8] {
+    debug_assert!(start <= end);
+    core::slice::from_raw_parts(start, end as usize - start as usize)
 }
 
 impl<'a> Iterator for Bytes<'a> {
@@ -84,133 +177,15 @@ impl<'a> Iterator for Bytes<'a> {
 
     #[inline]
     fn next(&mut self) -> Option<u8> {
-        if self.slice.len() > self.pos {
-            let b = unsafe { *self.slice.get_unchecked(self.pos) };
-            self.pos += 1;
-            Some(b)
+        if self.cursor < self.end {
+            // SAFETY: bounds checked dereference
+            unsafe {
+                let b = *self.cursor;
+                self.bump();
+                Some(b)
+            }
         } else {
             None
         }
-    }
-}
-
-pub struct Bytes8<'a, 'b: 'a> {
-    bytes: &'a mut Bytes<'b>,
-    #[cfg(debug_assertions)]
-    pos: usize
-}
-
-macro_rules! bytes8_methods {
-    ($f:ident, $pos:expr) => {
-        #[inline]
-        pub fn $f(&mut self) -> u8 {
-            self.assert_pos($pos);
-            let b = unsafe { *self.bytes.slice.get_unchecked(self.bytes.pos) };
-            self.bytes.pos += 1;
-            b
-        }
-    };
-    () => {
-        bytes8_methods!(_0, 0);
-        bytes8_methods!(_1, 1);
-        bytes8_methods!(_2, 2);
-        bytes8_methods!(_3, 3);
-        bytes8_methods!(_4, 4);
-        bytes8_methods!(_5, 5);
-        bytes8_methods!(_6, 6);
-        bytes8_methods!(_7, 7);
-    }
-}
-
-impl<'a, 'b: 'a> Bytes8<'a, 'b> {
-    bytes8_methods! {}
-
-    #[cfg(not(debug_assertions))]
-    #[inline]
-    fn new(bytes: &'a mut Bytes<'b>) -> Bytes8<'a, 'b> {
-        Bytes8 {
-            bytes: bytes,
-        }
-    }
-
-    #[cfg(debug_assertions)]
-    #[inline]
-    fn new(bytes: &'a mut Bytes<'b>) -> Bytes8<'a, 'b> {
-        Bytes8 {
-            bytes,
-            pos: 0,
-        }
-    }
-
-    #[cfg(not(debug_assertions))]
-    #[inline]
-    fn assert_pos(&mut self, _pos: usize) {
-    }
-
-    #[cfg(debug_assertions)]
-    #[inline]
-    fn assert_pos(&mut self, pos: usize) {
-        assert!(self.pos == pos);
-        self.pos += 1;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Bytes;
-
-    #[test]
-    fn test_next_8_too_short() {
-        // Start with 10 bytes.
-        let slice = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8];
-        let mut bytes = Bytes::new(&slice);
-        // Skip 3 of them.
-        unsafe { bytes.advance(3); }
-        // There should be 7 left, not enough to call next_8.
-        assert!(bytes.next_8().is_none());
-    }
-
-    #[test]
-    fn test_next_8_just_right() {
-        // Start with 10 bytes.
-        let slice = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8];
-        let mut bytes = Bytes::new(&slice);
-        // Skip 2 of them.
-        unsafe { bytes.advance(2); }
-        // There should be 8 left, just enough to call next_8.
-        let ret = bytes.next_8();
-        assert!(ret.is_some());
-        let mut ret = ret.unwrap();
-        // They should be the bytes starting with 2.
-        assert_eq!(ret._0(), 2u8);
-        assert_eq!(ret._1(), 3u8);
-        assert_eq!(ret._2(), 4u8);
-        assert_eq!(ret._3(), 5u8);
-        assert_eq!(ret._4(), 6u8);
-        assert_eq!(ret._5(), 7u8);
-        assert_eq!(ret._6(), 8u8);
-        assert_eq!(ret._7(), 9u8);
-    }
-
-    #[test]
-    fn test_next_8_extra() {
-        // Start with 10 bytes.
-        let slice = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8];
-        let mut bytes = Bytes::new(&slice);
-        // Skip 1 of them.
-        unsafe { bytes.advance(1); }
-        // There should be 9 left, more than enough to call next_8.
-        let ret = bytes.next_8();
-        assert!(ret.is_some());
-        let mut ret = ret.unwrap();
-        // They should be the bytes starting with 1.
-        assert_eq!(ret._0(), 1u8);
-        assert_eq!(ret._1(), 2u8);
-        assert_eq!(ret._2(), 3u8);
-        assert_eq!(ret._3(), 4u8);
-        assert_eq!(ret._4(), 5u8);
-        assert_eq!(ret._5(), 6u8);
-        assert_eq!(ret._6(), 7u8);
-        assert_eq!(ret._7(), 8u8);
     }
 }

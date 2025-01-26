@@ -1,16 +1,15 @@
-// Copyright 2017, Igor Shaula
+// Copyright 2023, Igor Shaula
 // Licensed under the MIT License <LICENSE or
 // http://opensource.org/licenses/MIT>. This file
 // may not be copied, modified, or distributed
 // except according to those terms.
 use self::EncoderState::*;
-use super::enums::*;
-use super::transaction::Transaction;
-use super::RegKey;
+use crate::enums::*;
+use crate::reg_key::RegKey;
+use crate::transaction::Transaction;
 use std::error::Error;
 use std::fmt;
 use std::io;
-use winapi::shared::minwindef::DWORD;
 
 macro_rules! emit_value {
     ($s:ident, $v:ident) => {
@@ -38,6 +37,7 @@ pub enum EncoderError {
     SerializerError(String),
     IoError(io::Error),
     NoFieldName,
+    KeyMustBeAString,
 }
 
 impl fmt::Display for EncoderError {
@@ -46,16 +46,7 @@ impl fmt::Display for EncoderError {
     }
 }
 
-impl Error for EncoderError {
-    fn description(&self) -> &str {
-        use self::EncoderError::*;
-        match *self {
-            EncodeNotImplemented(ref s) | SerializerError(ref s) => s,
-            IoError(ref e) => e.description(),
-            NoFieldName => "No field name",
-        }
-    }
-}
+impl Error for EncoderError {}
 
 pub type EncodeResult<T> = Result<T, EncoderError>;
 
@@ -79,11 +70,11 @@ pub struct Encoder {
     state: EncoderState,
 }
 
-const ENCODER_SAM: DWORD = KEY_CREATE_SUB_KEY | KEY_SET_VALUE;
+const ENCODER_SAM: u32 = KEY_CREATE_SUB_KEY | KEY_SET_VALUE;
 
 impl Encoder {
     pub fn from_key(key: &RegKey) -> EncodeResult<Encoder> {
-        let tr = try!(Transaction::new());
+        let tr = Transaction::new()?;
         key.open_subkey_transacted_with_flags("", &tr, ENCODER_SAM)
             .map(|k| Encoder::new(k, tr))
             .map_err(EncoderError::IoError)
@@ -93,8 +84,8 @@ impl Encoder {
         let mut keys = Vec::with_capacity(5);
         keys.push(key);
         Encoder {
-            keys: keys,
-            tr: tr,
+            keys,
+            tr,
             state: Start,
         }
     }

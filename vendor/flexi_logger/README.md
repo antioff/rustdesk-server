@@ -6,7 +6,7 @@ other output streams, and that can be influenced while the program is running.**
 [![Latest version](https://img.shields.io/crates/v/flexi_logger.svg)](https://crates.io/crates/flexi_logger)
 [![Documentation](https://docs.rs/flexi_logger/badge.svg)](https://docs.rs/flexi_logger)
 [![License](https://img.shields.io/crates/l/flexi_logger.svg)](https://github.com/emabee/flexi_logger)
-[![Build](https://img.shields.io/github/workflow/status/emabee/flexi_logger/CI/master)](https://github.com/emabee/flexi_logger/actions?query=workflow%3ACI)
+[![Build](https://img.shields.io/github/actions/workflow/status/emabee/flexi_logger/ci_test.yml?branch=master)](https://github.com/emabee/flexi_logger/actions?query=workflow%3ACI)
 
 ## Usage
 
@@ -17,7 +17,7 @@ and you use the ```log``` macros to write log lines from your code):
 
 ```toml
 [dependencies]
-flexi_logger = "0.22"
+flexi_logger = "0.27"
 log = "0.4"
 ```
 
@@ -53,12 +53,15 @@ There are many configuration options to e.g.
 See
 
 * the documentation of module
-  [code_examples](https://docs.rs/flexi_logger/latest/flexi_logger/code_examples/index.html) for a bunch of examples,
-* the [API documentation](https://docs.rs/flexi_logger/latest/flexi_logger) for a complete reference.
+  [code_examples](https://docs.rs/flexi_logger/latest/flexi_logger/code_examples/index.html)
+  for a bunch of examples,
+* the [API documentation](https://docs.rs/flexi_logger/latest/flexi_logger)
+  for a complete reference.
 
 ## Minimal rust version
 
-The earliest supported rust version is currently "1.53.0".
+The minimal supported rust version is currently "1.67.1",
+due to a change in a patch version of a dependency.
 
 ## Crate Features
 
@@ -66,7 +69,7 @@ Make use of the non-default features by specifying them in your `Cargo.toml`, e.
 
 ```toml
 [dependencies]
-flexi_logger = { version = "0.22", features = ["async", "specfile", "compress"] }
+flexi_logger = { version = "0.27", features = ["async", "specfile", "compress"] }
 log = "0.4"
 ```
 
@@ -74,7 +77,7 @@ or, to get the smallest footprint (and no colors), switch off even the default f
 
 ```toml
 [dependencies]
-flexi_logger = { version = "0.22", default_features = false }
+flexi_logger = { version = "0.27", default_features = false }
 log = "0.4"
 ```
 
@@ -84,7 +87,9 @@ Adds an additional write mode that decouples `flexi_logger`'s I/O from your appl
 Works with `log_to_stdout()`, `log_to_stderr()`, and `log_to_file()`.
 See [here](./docs/diagrams.pdf) for a performance comparison of some write modes.
 
-Adds a dependency to [`crossbeam`](https://docs.rs/crossbeam/0.8.1/crossbeam/index.html).
+Adds dependencies to
+[`crossbeam-channel`](https://docs.rs/crossbeam-channel/latest/crossbeam_channel/)
+and [`crossbeam-queue`](https://docs.rs/crossbeam-queue/latest/crossbeam_queue/).
 
 ### **`colors`** (*default feature*)
 
@@ -93,19 +98,21 @@ by implementing and using your own coloring format function.
 
 The default feature `colors` simplifies this by doing three things:
 
-* it activates the optional dependency to `ansi_term` and
+* it activates the optional dependency to `nu_ansi_term` and
 * provides additional colored pendants to the existing uncolored format functions
 * it uses `colored_default_format()` for the output to stderr,
   and the non-colored `default_format()` for the output to files
-* it activates the optional dependency to `atty` to being able to switch off
+* it activates the optional dependency to `is-terminal` to being able to switch off
   coloring if the output is not sent to a terminal but e.g. piped to another program.
 
-**<span style="color:red">C</span><span style="color:blue">o</span><span style="color:green">l</span><span style="color:orange">o</span><span style="color:magenta">r</span><span style="color:darkturquoise">s</span>**,
+**<span style="color:red">C</span><span style="color:blue">o</span><span
+style="color:green">l</span><span style="color:orange">o</span><span
+style="color:magenta">r</span><span style="color:darkturquoise">s</span>**,
 or styles in general, are a matter of taste, and no choice will fit every need.
 So you can override the default formatting and coloring in various ways.
 
-With switching off the default features and choosing feature `atty` explicitly
-(see [usage](#usage)) you can remove the ansi_term-based coloring
+With switching off the default features and choosing feature `is-terminal` explicitly
+(see [usage](#usage)) you can remove the `nu_ansi_term`-based coloring
 but keep the capability to switch off your own coloring.
 
 ### **`compress`**
@@ -143,11 +150,9 @@ For that reason the feature is not active by default.
 Pretty much like `specfile`, except that updates to the file are being ignored.
 See [here](https://github.com/emabee/flexi_logger/issues/59) for more details.
 
-### **`syslog`**
+### **`syslog_writer`**
 
 Adds `SyslogWriter`, a `LogWriter` implementation that sends log entries to the syslog.
-
-Not all variations of it are well tested. Feedback of all kinds is appreciated.
 
 ### **`textfilter`** (*default feature*)
 
@@ -156,31 +161,6 @@ Adds the ability to filter logs by text, but also adds a dependency on the regex
 ### **`trc`**
 
 An experimental feature that allows using `flexi_logger` functionality with `tracing`.
-
-### **`use_chrono_for_offset`**
-
-The advisory [RUSTSEC-2020-0159](https://rustsec.org/advisories/RUSTSEC-2020-0159) hits both
-the `chrono` and the `time` crate.
-Since `time` is striving for a solution, while `chrono` appears to be unmaintained,
-`flexi_logger` switched from `chrono` to `time`.
-However, `time`'s "strategy" to solve the advisory is overly puristic:
-it refuses to obtain the UTC offset on unix platforms, if the program is multi-threaded
-or running on a unix version other than `linux`.
-
-`flexi_logger` tries to solve this dilemma by obtaining the UTC offset only once,
-during initialization, when most programs are still single-threaded.
-`time` should then be able to provide the correct offset on linux.
-
-If this does not work, activate feature `use_chrono_for_offset`, which
-
-* re-introduces the dependency to `chrono`
-* uses `chrono` to determine the UTC offset
-* makes your program again affected by
-  [RUSTSEC-2020-0159](https://rustsec.org/advisories/RUSTSEC-2020-0159),
-  which in many cases seems acceptable.
-
-Note that this feature will be removed as soon as `time` allows obtaining the UTC offset
-again on all platforms.
 
 ## Versions
 

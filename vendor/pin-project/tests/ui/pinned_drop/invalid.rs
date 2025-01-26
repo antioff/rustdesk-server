@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
 mod argument {
     use std::pin::Pin;
 
@@ -6,7 +8,7 @@ mod argument {
     #[pin_project(PinnedDrop)]
     struct UnexpectedArg1(());
 
-    #[pinned_drop(foo)] //~ ERROR unexpected token
+    #[pinned_drop(foo)] //~ ERROR unexpected argument
     impl PinnedDrop for UnexpectedArg1 {
         fn drop(self: Pin<&mut Self>) {}
     }

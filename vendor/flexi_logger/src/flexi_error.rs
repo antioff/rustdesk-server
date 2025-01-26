@@ -3,11 +3,16 @@ use crate::log_specification::LogSpecification;
 use thiserror::Error;
 
 /// Describes errors in the initialization of `flexi_logger`.
+#[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum FlexiLoggerError {
     /// Chosen reset not possible.
     #[error("Chosen reset not possible")]
     Reset,
+
+    /// Method not possible because duplication is not possible.
+    #[error("Method not possible because duplication is not possible")]
+    NoDuplication,
 
     /// Method not possible because no file logger is configured.
     #[error("Method not possible because no file logger is configured")]
@@ -36,21 +41,25 @@ pub enum FlexiLoggerError {
     /// Filesystem notifications for the specfile could not be set up.
     #[error("Filesystem notifications for the specfile or the log file could not be set up")]
     #[cfg(feature = "notify")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "notify")))]
     Notify(#[from] notify::Error),
 
     /// Parsing the configured logspec toml-file failed.
     #[error("Parsing the configured logspec toml-file failed")]
     #[cfg(feature = "specfile_without_notification")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "specfile")))]
     SpecfileToml(#[from] toml::de::Error),
 
     /// Specfile cannot be accessed or created.
     #[error("Specfile cannot be accessed or created")]
     #[cfg(feature = "specfile_without_notification")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "specfile")))]
     SpecfileIo(std::io::Error),
 
     /// Specfile has an unsupported extension.
     #[error("Specfile has an unsupported extension")]
     #[cfg(feature = "specfile_without_notification")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "specfile")))]
     SpecfileExtension(&'static str),
 
     /// Invalid level filter.
@@ -80,7 +89,13 @@ pub enum FlexiLoggerError {
     #[cfg(feature = "async")]
     #[cfg_attr(docsrs, doc(cfg(feature = "async")))]
     #[error("Logger is shut down")]
-    Shutdown(#[from] crossbeam::channel::SendError<Vec<u8>>),
+    Shutdown(#[from] crossbeam_channel::SendError<Vec<u8>>),
+
+    ///
+    #[cfg(feature = "trc")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "trc")))]
+    #[error("Tracing initialization failed")]
+    TracingSetup(#[from] tracing::subscriber::SetGlobalDefaultError),
 }
 
 impl From<std::convert::Infallible> for FlexiLoggerError {

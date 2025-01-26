@@ -12,8 +12,13 @@
 [package]
 edition = "2018"
 name = "tokio-socks"
-version = "0.5.1"
+version = "0.5.2"
 authors = ["Yilin Chen <sticnarf@gmail.com>"]
+build = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
 description = "Asynchronous SOCKS proxy support for Rust."
 homepage = "https://github.com/sticnarf/tokio-socks"
 documentation = "https://docs.rs/tokio-socks"
@@ -32,47 +37,89 @@ categories = [
 license = "MIT"
 repository = "https://github.com/sticnarf/tokio-socks"
 
+[lib]
+name = "tokio_socks"
+path = "src/lib.rs"
+
+[[example]]
+name = "chainproxy"
+path = "examples/chainproxy.rs"
+required-features = ["tokio"]
+
 [[example]]
 name = "socket"
-required-features = ["tor"]
+path = "examples/socket.rs"
+required-features = [
+    "tokio",
+    "tor",
+]
 
 [[example]]
 name = "tor"
-required-features = ["tor"]
+path = "examples/tor.rs"
+required-features = [
+    "tokio",
+    "tor",
+]
 
-[dependencies]
-bytes = "1.1"
-either = "1.6"
-futures-core = "0.3"
-futures-sink = "0.3"
-pin-project = "1.0"
-thiserror = "1.0"
+[[test]]
+name = "long_username_password_auth"
+path = "tests/long_username_password_auth.rs"
+
+[[test]]
+name = "no_auth"
+path = "tests/no_auth.rs"
+
+[[test]]
+name = "socks4_no_auth"
+path = "tests/socks4_no_auth.rs"
+
+[[test]]
+name = "socks4_userid"
+path = "tests/socks4_userid.rs"
+
+[[test]]
+name = "username_auth"
+path = "tests/username_auth.rs"
+
+[dependencies.either]
+version = "1"
+
+[dependencies.futures-io]
+version = "0.3"
+optional = true
 
 [dependencies.futures-util]
 version = "0.3"
 default-features = false
 
+[dependencies.thiserror]
+version = "1.0"
+
 [dependencies.tokio]
-version = "1.15"
+version = "1.0"
 features = [
     "io-util",
     "net",
 ]
+optional = true
 
-[dependencies.tokio-util]
-version = "0.6"
-features = [
-    "codec",
-    "net",
-]
+[dev-dependencies.futures-executor]
+version = "0.3"
 
-[dev-dependencies]
-futures-executor = "0.3"
-hyper = "0.14"
-once_cell = "1.9"
+[dev-dependencies.futures-util]
+version = "0.3"
+features = ["io"]
+default-features = false
+
+[dev-dependencies.once_cell]
+version = "1.2.0"
+
+[dev-dependencies.smol]
+version = "2.0.0"
 
 [dev-dependencies.tokio]
-version = "1.15"
+version = "1.0"
 features = [
     "io-util",
     "rt-multi-thread",
@@ -80,7 +127,5 @@ features = [
 ]
 
 [features]
+default = ["tokio"]
 tor = []
-
-[badges.travis-ci]
-repository = "sticnarf/tokio-socks"

@@ -53,7 +53,7 @@ fn work(value: u8) {
     {
         let logger = logger
             .start()
-            .unwrap_or_else(|e| panic!("Logger initialization failed with {}", e));
+            .unwrap_or_else(|e| panic!("Logger initialization failed with {e}"));
 
         // write some log lines to initialize the file
         info!("XXX 1 AAA");
@@ -64,15 +64,14 @@ fn work(value: u8) {
         for i in 0..100 {
             if i % 25 == 20 {
                 let target_path = target_filespec.as_pathbuf(Some(&i.to_string()));
-                match std::fs::rename(file_path.clone(), &target_path.clone()) {
+                match std::fs::rename(file_path.clone(), target_path.clone()) {
                     Ok(()) => {
                         println!("Renamed the log file {:?} to {:?}", file_path, &target_path);
-                        logger.reopen_outputfile().unwrap();
+                        logger.reopen_output().unwrap();
                     }
                     Err(e) => {
                         panic!(
-                            "Cannot rename log file {:?} to {:?} due to {:?}",
-                            file_path, target_path, e
+                            "Cannot rename log file {file_path:?} to {target_path:?} due to {e:?}",
                         )
                     }
                 }

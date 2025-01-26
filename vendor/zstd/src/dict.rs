@@ -2,7 +2,7 @@
 //!
 //! A dictionary can help improve the compression of small files.
 //! The dictionary must be present during decompression,
-//! but can be shared accross multiple "similar" files.
+//! but can be shared across multiple "similar" files.
 //!
 //! Creating a dictionary using the `zstd` C library,
 //! using the `zstd` command-line interface, using this library,
@@ -14,15 +14,15 @@
 //! [`Encoder::with_dictionary`]: ../struct.Encoder.html#method.with_dictionary
 //! [`Decoder::with_dictionary`]: ../struct.Decoder.html#method.with_dictionary
 
-use crate::map_error_code;
-use std::fs;
-
+#[cfg(feature = "zdict_builder")]
 use std::io::{self, Read};
-use std::path;
 
 pub use zstd_safe::{CDict, DDict};
 
 /// Prepared dictionary for compression
+///
+/// A dictionary can include its own copy of the data (if it is `'static`), or it can merely point
+/// to a separate buffer (if it has another lifetime).
 pub struct EncoderDictionary<'a> {
     cdict: CDict<'a>,
 }
@@ -40,6 +40,7 @@ impl EncoderDictionary<'static> {
 
 impl<'a> EncoderDictionary<'a> {
     #[cfg(feature = "experimental")]
+    #[cfg_attr(feature = "doc-cfg", doc(cfg(feature = "experimental")))]
     /// Create prepared dictionary for compression
     ///
     /// A level of `0` uses zstd's default (currently `3`).
@@ -47,7 +48,7 @@ impl<'a> EncoderDictionary<'a> {
     /// Only available with the `experimental` feature. Use `EncoderDictionary::copy` otherwise.
     pub fn new(dictionary: &'a [u8], level: i32) -> Self {
         Self {
-            cdict: zstd_safe::create_cdict_by_reference(dictionary, level),
+            cdict: zstd_safe::CDict::create_by_reference(dictionary, level),
         }
     }
 
@@ -75,12 +76,13 @@ impl DecoderDictionary<'static> {
 
 impl<'a> DecoderDictionary<'a> {
     #[cfg(feature = "experimental")]
+    #[cfg_attr(feature = "doc-cfg", doc(cfg(feature = "experimental")))]
     /// Create prepared dictionary for decompression
     ///
     /// Only available with the `experimental` feature. Use `DecoderDictionary::copy` otherwise.
     pub fn new(dict: &'a [u8]) -> Self {
         Self {
-            ddict: zstd_safe::create_ddict_by_reference(dict),
+            ddict: zstd_safe::DDict::create_by_reference(dict),
         }
     }
 
@@ -90,15 +92,27 @@ impl<'a> DecoderDictionary<'a> {
     }
 }
 
-/// Train a dictionary from a big continuous chunk of data.
+/// Train a dictionary from a big continuous chunk of data, with all samples
+/// contiguous in memory.
 ///
 /// This is the most efficient way to train a dictionary,
 /// since this is directly fed into `zstd`.
+///
+/// * `sample_data` is the concatenation of all sample data.
+/// * `sample_sizes` is the size of each sample in `sample_data`.
+///     The sum of all `sample_sizes` should equal the length of `sample_data`.
+/// * `max_size` is the maximum size of the dictionary to generate.
+///
+/// The result is the dictionary data. You can, for example, feed it to [`CDict::create`].
+#[cfg(feature = "zdict_builder")]
+#[cfg_attr(feature = "doc-cfg", doc(cfg(feature = "zdict_builder")))]
 pub fn from_continuous(
     sample_data: &[u8],
     sample_sizes: &[usize],
     max_size: usize,
 ) -> io::Result<Vec<u8>> {
+    use crate::map_error_code;
+
     // Complain if the lengths don't add up to the entire data.
     if sample_sizes.iter().sum::<usize>() != sample_data.len() {
         return Err(io::Error::new(
@@ -115,44 +129,120 @@ pub fn from_continuous(
 
 /// Train a dictionary from multiple samples.
 ///
-/// The samples will internaly be copied to a single continuous buffer,
+/// The samples will internally be copied to a single continuous buffer,
 /// so make sure you have enough memory available.
 ///
 /// If you need to stretch your system's limits,
 /// [`from_continuous`] directly uses the given slice.
 ///
 /// [`from_continuous`]: ./fn.from_continuous.html
+///
+/// * `samples` is a list of individual samples to train on.
+/// * `max_size` is the maximum size of the dictionary to generate.
+///
+/// The result is the dictionary data. You can, for example, feed it to [`CDict::create`].
+#[cfg(feature = "zdict_builder")]
+#[cfg_attr(feature = "doc-cfg", doc(cfg(feature = "zdict_builder")))]
 pub fn from_samples<S: AsRef<[u8]>>(
     samples: &[S],
     max_size: usize,
 ) -> io::Result<Vec<u8>> {
+    // Pre-allocate the entire required size.
+    let total_length: usize =
+        samples.iter().map(|sample| sample.as_ref().len()).sum();
+
+    let mut data = Vec::with_capacity(total_length);
+
     // Copy every sample to a big chunk of memory
-    let data: Vec<_> =
-        samples.iter().flat_map(|s| s.as_ref()).cloned().collect();
+    data.extend(samples.iter().flat_map(|s| s.as_ref()).cloned());
+
     let sizes: Vec<_> = samples.iter().map(|s| s.as_ref().len()).collect();
 
     from_continuous(&data, &sizes, max_size)
 }
 
-/// Train a dict from a list of files.
-pub fn from_files<I, P>(filenames: I, max_size: usize) -> io::Result<Vec<u8>>
+/// Train a dictionary from multiple samples.
+///
+/// Unlike [`from_samples`], this does not require having a list of all samples.
+/// It also allows running into an error when iterating through the samples.
+///
+/// They will still be copied to a continuous array and fed to [`from_continuous`].
+///
+/// * `samples` is an iterator of individual samples to train on.
+/// * `max_size` is the maximum size of the dictionary to generate.
+///
+/// The result is the dictionary data. You can, for example, feed it to [`CDict::create`].
+///
+/// # Examples
+///
+/// ```rust,no_run
+/// // Train from a couple of json files.
+/// let dict_buffer = zstd::dict::from_sample_iterator(
+///     ["file_a.json", "file_b.json"]
+///         .into_iter()
+///         .map(|filename| std::fs::File::open(filename)),
+///     10_000,  // 10kB dictionary
+/// ).unwrap();
+/// ```
+///
+/// ```rust,no_run
+/// use std::io::BufRead as _;
+/// // Treat each line from stdin as a separate sample.
+/// let dict_buffer = zstd::dict::from_sample_iterator(
+///     std::io::stdin().lock().lines().map(|line: std::io::Result<String>| {
+///         // Transform each line into a `Cursor<Vec<u8>>` so they implement Read.
+///         line.map(String::into_bytes)
+///             .map(std::io::Cursor::new)
+///     }),
+///     10_000,  // 10kB dictionary
+/// ).unwrap();
+/// ```
+#[cfg(feature = "zdict_builder")]
+#[cfg_attr(feature = "doc-cfg", doc(cfg(feature = "zdict_builder")))]
+pub fn from_sample_iterator<I, R>(
+    samples: I,
+    max_size: usize,
+) -> io::Result<Vec<u8>>
 where
-    P: AsRef<path::Path>,
-    I: IntoIterator<Item = P>,
+    I: IntoIterator<Item = io::Result<R>>,
+    R: Read,
 {
-    let mut buffer = Vec::new();
+    let mut data = Vec::new();
     let mut sizes = Vec::new();
 
-    for filename in filenames {
-        let mut file = fs::File::open(filename)?;
-        let len = file.read_to_end(&mut buffer)?;
+    for sample in samples {
+        let mut sample = sample?;
+        let len = sample.read_to_end(&mut data)?;
         sizes.push(len);
     }
 
-    from_continuous(&buffer, &sizes, max_size)
+    from_continuous(&data, &sizes, max_size)
+}
+
+/// Train a dict from a list of files.
+///
+/// * `filenames` is an iterator of files to load. Each file will be treated as an individual
+///     sample.
+/// * `max_size` is the maximum size of the dictionary to generate.
+///
+/// The result is the dictionary data. You can, for example, feed it to [`CDict::create`].
+#[cfg(feature = "zdict_builder")]
+#[cfg_attr(feature = "doc-cfg", doc(cfg(feature = "zdict_builder")))]
+pub fn from_files<I, P>(filenames: I, max_size: usize) -> io::Result<Vec<u8>>
+where
+    P: AsRef<std::path::Path>,
+    I: IntoIterator<Item = P>,
+{
+    from_sample_iterator(
+        filenames
+            .into_iter()
+            .map(|filename| std::fs::File::open(filename)),
+        max_size,
+    )
 }
 
 #[cfg(test)]
+#[cfg(feature = "zdict_builder")]
 mod tests {
     use std::fs;
     use std::io;

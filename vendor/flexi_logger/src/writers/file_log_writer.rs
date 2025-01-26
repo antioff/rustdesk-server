@@ -7,11 +7,11 @@ mod threads;
 
 pub use self::builder::{ArcFileLogWriter, FileLogWriterBuilder, FileLogWriterHandle};
 pub use self::config::FileLogWriterConfig;
-pub(crate) use self::state::remove_or_compress_too_old_logfiles_impl;
 
 use self::{config::RotationConfig, state::State, state_handle::StateHandle};
 use crate::{
-    writers::LogWriter, DeferredNow, EffectiveWriteMode, FileSpec, FlexiLoggerError, FormatFunction,
+    writers::LogWriter, DeferredNow, EffectiveWriteMode, FileSpec, FlexiLoggerError,
+    FormatFunction, LogfileSelector,
 };
 use log::Record;
 use std::path::PathBuf;
@@ -45,7 +45,6 @@ impl FileLogWriter {
 
             #[cfg(feature = "async")]
             EffectiveWriteMode::AsyncWith {
-                bufsize: _,
                 pool_capa,
                 message_capa,
                 flush_interval: _,
@@ -69,12 +68,6 @@ impl FileLogWriter {
     #[inline]
     pub fn format(&self) -> FormatFunction {
         self.state_handle.format_function()
-    }
-
-    #[must_use]
-    #[doc(hidden)]
-    pub fn current_filename(&self) -> PathBuf {
-        self.state_handle.current_filename()
     }
 
     pub(crate) fn plain_write(&self, buffer: &[u8]) -> std::result::Result<usize, std::io::Error> {
@@ -132,6 +125,33 @@ impl FileLogWriter {
     pub fn reopen_outputfile(&self) -> Result<(), FlexiLoggerError> {
         self.state_handle.reopen_outputfile()
     }
+
+    /// Trigger an extra log file rotation.
+    ///
+    /// Does nothing if rotation is not configured.
+    ///
+    /// # Errors
+    ///
+    /// `FlexiLoggerError::Poison` if some mutex is poisoned.
+    ///
+    /// IO errors.
+    pub fn rotate(&self) -> Result<(), FlexiLoggerError> {
+        self.state_handle.rotate()
+    }
+
+    /// Returns the list of existing log files according to the current `FileSpec`.
+    ///
+    /// The list includes the current log file and the compressed files, if they exist.
+    ///
+    /// # Errors
+    ///
+    /// `FlexiLoggerError::Poison` if some mutex is poisoned.
+    pub fn existing_log_files(
+        &self,
+        selector: &LogfileSelector,
+    ) -> Result<Vec<PathBuf>, FlexiLoggerError> {
+        self.state_handle.existing_log_files(selector)
+    }
 }
 
 impl LogWriter for FileLogWriter {
@@ -148,6 +168,14 @@ impl LogWriter for FileLogWriter {
     #[inline]
     fn max_log_level(&self) -> log::LevelFilter {
         self.max_log_level
+    }
+
+    fn reopen_output(&self) -> Result<(), FlexiLoggerError> {
+        self.reopen_outputfile()
+    }
+
+    fn rotate(&self) -> Result<(), FlexiLoggerError> {
+        self.state_handle.rotate()
     }
 
     fn validate_logs(&self, expected: &[(&'static str, &'static str, &'static str)]) {
@@ -168,10 +196,10 @@ impl Drop for FileLogWriter {
 #[cfg(test)]
 mod test {
     use crate::{writers::LogWriter, Cleanup, Criterion, DeferredNow, FileSpec, Naming, WriteMode};
+    use chrono::Local;
     use std::ops::Add;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
-    use time::{format_description::FormatItem, macros::format_description};
 
     const DIRECTORY: &str = r"log_files/rotate";
     const ONE: &str = "ONE";
@@ -184,18 +212,13 @@ mod test {
     const EIGHT: &str = "EIGHT";
     const NINE: &str = "NINE";
 
-    const FMT_DASHES_U_DASHES: &[FormatItem<'static>] =
-        format_description!("[year]-[month]-[day]_[hour]-[minute]-[second]");
+    const FMT_DASHES_U_DASHES: &str = "%Y-%m-%d_%H-%M-%S";
 
     #[test]
     fn test_rotate_no_append_numbers() {
         // we use timestamp as discriminant to allow repeated runs
-        let mut ts = "false-numbers-".to_string();
-        ts.push_str(
-            &DeferredNow::now_local()
-                .format(FMT_DASHES_U_DASHES)
-                .unwrap(),
-        );
+        let ts =
+            String::from("false-numbers-") + &Local::now().format(FMT_DASHES_U_DASHES).to_string();
         let naming = Naming::Numbers;
 
         // ensure we start with -/-/-
@@ -233,12 +256,8 @@ mod test {
     #[test]
     fn test_rotate_with_append_numbers() {
         // we use timestamp as discriminant to allow repeated runs
-        let mut ts = "true-numbers-".to_string();
-        ts.push_str(
-            &DeferredNow::now_local()
-                .format(FMT_DASHES_U_DASHES)
-                .unwrap(),
-        );
+        let ts =
+            String::from("true-numbers-") + &Local::now().format(FMT_DASHES_U_DASHES).to_string();
         let naming = Naming::Numbers;
 
         // ensure we start with -/-/-
@@ -286,56 +305,51 @@ mod test {
     #[test]
     fn test_rotate_no_append_timestamps() {
         // we use timestamp as discriminant to allow repeated runs
-        let mut ts = "false-timestamps-".to_string();
-        ts.push_str(
-            &DeferredNow::now_local()
-                .format(FMT_DASHES_U_DASHES)
-                .unwrap(),
-        );
+        let ts_discr = String::from("false-timestamps-")
+            + &Local::now().format(FMT_DASHES_U_DASHES).to_string();
 
         let basename = String::from(DIRECTORY).add("/").add(
             &Path::new(&std::env::args().next().unwrap())
                 .file_stem().unwrap(/*cannot fail*/)
-                .to_string_lossy().to_string(),
+                .to_string_lossy(),
         );
         let naming = Naming::Timestamps;
 
-        // ensure we start with -/-/-
-        assert!(list_rotated_files(&basename, &ts).is_empty());
-        assert!(not_exists("CURRENT", &ts));
+        println!("{} ensure we start with -/-/-", chrono::Local::now());
+        assert!(list_rotated_files(&basename, &ts_discr).is_empty());
+        assert!(not_exists("CURRENT", &ts_discr));
 
-        // ensure this produces -/-/ONE
-        write_loglines(false, naming, &ts, &[ONE]);
-        assert!(list_rotated_files(&basename, &ts).is_empty());
-        assert!(contains("CURRENT", &ts, ONE));
-
-        std::thread::sleep(Duration::from_secs(2));
-        // ensure this produces ONE/-/TWO
-        write_loglines(false, naming, &ts, &[TWO]);
-        assert_eq!(list_rotated_files(&basename, &ts).len(), 1);
-        assert!(contains("CURRENT", &ts, TWO));
+        println!("{} ensure this produces -/-/ONE", chrono::Local::now());
+        write_loglines(false, naming, &ts_discr, &[ONE]);
+        assert!(list_rotated_files(&basename, &ts_discr).is_empty());
+        assert!(contains("CURRENT", &ts_discr, ONE));
 
         std::thread::sleep(Duration::from_secs(2));
-        // ensure this produces ONE/TWO/THREE
-        write_loglines(false, naming, &ts, &[THREE]);
-        assert_eq!(list_rotated_files(&basename, &ts).len(), 2);
-        assert!(contains("CURRENT", &ts, THREE));
+        println!("{} ensure this produces ONE/-/TWO", chrono::Local::now());
+        write_loglines(false, naming, &ts_discr, &[TWO]);
+        assert_eq!(list_rotated_files(&basename, &ts_discr).len(), 1);
+        assert!(contains("CURRENT", &ts_discr, TWO));
+
+        std::thread::sleep(Duration::from_secs(2));
+        println!(
+            "{} ensure this produces ONE/TWO/THREE",
+            chrono::Local::now()
+        );
+        write_loglines(false, naming, &ts_discr, &[THREE]);
+        assert_eq!(list_rotated_files(&basename, &ts_discr).len(), 2);
+        assert!(contains("CURRENT", &ts_discr, THREE));
     }
 
     #[test]
     fn test_rotate_with_append_timestamps() {
         // we use timestamp as discriminant to allow repeated runs
-        let mut ts = "true-timestamps-".to_string();
-        ts.push_str(
-            &DeferredNow::now_local()
-                .format(FMT_DASHES_U_DASHES)
-                .unwrap(),
-        );
+        let ts = String::from("true-timestamps-")
+            + &Local::now().format(FMT_DASHES_U_DASHES).to_string();
 
         let basename = String::from(DIRECTORY).add("/").add(
             &Path::new(&std::env::args().next().unwrap())
                 .file_stem().unwrap(/*cannot fail*/)
-                .to_string_lossy().to_string(),
+                .to_string_lossy(),
         );
         let naming = Naming::Timestamps;
 
@@ -382,7 +396,6 @@ mod test {
 
             #[cfg(feature = "async")]
             let flwb = flwb.write_mode(WriteMode::AsyncWith {
-                bufsize: 5,
                 pool_capa: 5,
                 message_capa: 400,
                 flush_interval: Duration::from_secs(0),
@@ -395,7 +408,7 @@ mod test {
                 flw.write(
                     &mut DeferredNow::new(),
                     &log::Record::builder()
-                        .args(format_args!("{}", i))
+                        .args(format_args!("{i}"))
                         .level(log::Level::Error)
                         .target("myApp")
                         .file(Some("server.rs"))
@@ -416,7 +429,7 @@ mod test {
                 &String::from(LOG_FOLDER).add("/").add(
                     &Path::new(&std::env::args().next().unwrap())
             .file_stem().unwrap(/*cannot fail*/)
-            .to_string_lossy().to_string(),
+            .to_string_lossy(),
                 ),
             )
             .add("_")
@@ -439,7 +452,6 @@ mod test {
         let write_mode = WriteMode::BufferDontFlushWith(4);
         #[cfg(feature = "async")]
         let write_mode = WriteMode::AsyncWith {
-            bufsize: 6,
             pool_capa: 7,
             message_capa: 8,
             flush_interval: Duration::from_secs(0),
@@ -472,7 +484,7 @@ mod test {
         )
         .unwrap();
 
-        println!("FileLogWriter {:?}", flw);
+        println!("FileLogWriter {flw:?}");
 
         flw.reset(
             &super::FileLogWriter::builder(
@@ -500,7 +512,7 @@ mod test {
                 .build(),
         )
         .unwrap();
-        println!("FileLogWriter {:?}", flw);
+        println!("FileLogWriter {flw:?}");
 
         assert!(flw
             .reset(
@@ -557,7 +569,7 @@ mod test {
             flw.write(
                 &mut DeferredNow::new(),
                 &log::Record::builder()
-                    .args(format_args!("{}", text))
+                    .args(format_args!("{text}"))
                     .level(log::Level::Error)
                     .target("myApp")
                     .file(Some("server.rs"))

@@ -1,15 +1,21 @@
 use super::{builder::FileLogWriterBuilder, config::FileLogWriterConfig, state::State};
-use crate::util::{buffer_with, eprint_err, io_err, ERRCODE};
 #[cfg(feature = "async")]
 use crate::util::{ASYNC_FLUSH, ASYNC_SHUTDOWN};
+use crate::{
+    util::{buffer_with, eprint_err, io_err, ErrorCode},
+    LogfileSelector,
+};
 use crate::{DeferredNow, FlexiLoggerError, FormatFunction};
-#[cfg(feature = "async")]
-use crossbeam::{channel::Sender, queue::ArrayQueue};
 use log::Record;
-use std::io::Write;
-use std::sync::{Arc, Mutex};
 #[cfg(feature = "async")]
 use std::thread::JoinHandle;
+use std::{
+    io::Write,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+#[cfg(feature = "async")]
+use {crossbeam_channel::Sender, crossbeam_queue::ArrayQueue};
 
 #[derive(Debug)]
 pub(super) enum StateHandle {
@@ -30,7 +36,7 @@ impl SyncHandle {
         let am_state = Arc::new(Mutex::new(state));
 
         if flush_interval.as_secs() != 0 || flush_interval.subsec_nanos() != 0 {
-            super::threads::start_sync_flusher(Arc::clone(&am_state), flush_interval);
+            super::state::start_sync_flusher(Arc::clone(&am_state), flush_interval);
         }
 
         Self {
@@ -46,7 +52,7 @@ impl std::fmt::Debug for SyncHandle {
             .field("am_state", &self.am_state)
             .field("format", &"<..>")
             .field("line_ending", &self.line_ending)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -73,14 +79,14 @@ impl AsyncHandle {
         let am_state = Arc::new(Mutex::new(state));
         let a_pool = Arc::new(ArrayQueue::new(pool_capa));
 
-        let (sender, mo_thread_handle) = super::threads::start_async_fs_writer(
+        let (sender, mo_thread_handle) = super::state::start_async_fs_writer(
             Arc::clone(&am_state),
             message_capa,
             Arc::clone(&a_pool),
         );
 
         if flush_interval != std::time::Duration::from_secs(0) {
-            super::threads::start_async_fs_flusher(sender.clone(), flush_interval);
+            super::state::start_async_fs_flusher(sender.clone(), flush_interval);
         }
 
         Self {
@@ -97,11 +103,11 @@ impl AsyncHandle {
     fn write(&self, now: &mut DeferredNow, record: &Record) -> Result<(), std::io::Error> {
         let mut buffer = self.pop_buffer();
         (self.format_function)(&mut buffer, now, record).map_err(|e| {
-            eprint_err(ERRCODE::Format, "formatting failed", &e);
+            eprint_err(ErrorCode::Format, "formatting failed", &e);
             e
         })?;
         buffer.write_all(self.line_ending).map_err(|e| {
-            eprint_err(ERRCODE::Write, "writing failed", &e);
+            eprint_err(ErrorCode::Write, "writing failed", &e);
             e
         })?;
         self.sender.send(buffer).map_err(|_e| io_err("Send"))
@@ -125,7 +131,7 @@ impl std::fmt::Debug for AsyncHandle {
             .field("message_capa", &self.message_capa)
             .field("format", &"<..>")
             .field("line_ending", &self.line_ending)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -151,16 +157,6 @@ impl StateHandle {
         ))
     }
 
-    pub(super) fn current_filename(&self) -> std::path::PathBuf {
-        match self {
-            StateHandle::Sync(handle) => handle.am_state.lock(),
-            #[cfg(feature = "async")]
-            StateHandle::Async(handle) => handle.am_state.lock(),
-        }
-        .expect("state_handle.am_state is poisoned")
-        .current_filename()
-    }
-
     pub(super) fn format_function(&self) -> FormatFunction {
         match self {
             StateHandle::Sync(handle) => handle.format_function,
@@ -174,7 +170,7 @@ impl StateHandle {
             StateHandle::Sync(handle) => {
                 let mut state_guard = handle.am_state.lock().map_err(|_e| io_err("Poison"))?;
                 let state = &mut *state_guard;
-                state.write_buffer(buffer).map(|_| buffer.len())
+                state.write_buffer(buffer).map(|()| buffer.len())
             }
             #[cfg(feature = "async")]
             StateHandle::Async(handle) => {
@@ -195,17 +191,17 @@ impl StateHandle {
                 buffer_with(|tl_buf| match tl_buf.try_borrow_mut() {
                     Ok(mut buffer) => {
                         (handle.format_function)(&mut *buffer, now, record).unwrap_or_else(|e| {
-                            eprint_err(ERRCODE::Format, "formatting failed", &e);
+                            eprint_err(ErrorCode::Format, "formatting failed", &e);
                         });
                         buffer
                             .write_all(handle.line_ending)
-                            .unwrap_or_else(|e| eprint_err(ERRCODE::Write, "writing failed", &e));
+                            .unwrap_or_else(|e| eprint_err(ErrorCode::Write, "writing failed", &e));
                         handle
                             .am_state
                             .lock()
                             .expect("state_handle.am_state is poisoned")
-                            .write_buffer(&*buffer)
-                            .unwrap_or_else(|e| eprint_err(ERRCODE::Write, "writing failed", &e));
+                            .write_buffer(&buffer)
+                            .unwrap_or_else(|e| eprint_err(ErrorCode::Write, "writing failed", &e));
                         buffer.clear();
                     }
                     Err(_e) => {
@@ -215,7 +211,7 @@ impl StateHandle {
                         // outer most message is printed
                         let mut tmp_buf = Vec::<u8>::with_capacity(200);
                         (handle.format_function)(&mut tmp_buf, now, record).unwrap_or_else(|e| {
-                            eprint_err(ERRCODE::Format, "formatting failed", &e);
+                            eprint_err(ErrorCode::Format, "formatting failed", &e);
                         });
                         let mut state_guard = handle
                             .am_state
@@ -224,10 +220,10 @@ impl StateHandle {
                         let state = &mut *state_guard;
                         tmp_buf
                             .write_all(state.config().line_ending)
-                            .unwrap_or_else(|e| eprint_err(ERRCODE::Write, "writing failed", &e));
+                            .unwrap_or_else(|e| eprint_err(ErrorCode::Write, "writing failed", &e));
                         state
                             .write_buffer(&tmp_buf)
-                            .unwrap_or_else(|e| eprint_err(ERRCODE::Write, "writing failed", &e));
+                            .unwrap_or_else(|e| eprint_err(ErrorCode::Write, "writing failed", &e));
                     }
                 });
             }
@@ -278,6 +274,16 @@ impl StateHandle {
         Ok(state.reopen_outputfile()?)
     }
 
+    pub(super) fn rotate(&self) -> Result<(), FlexiLoggerError> {
+        let mut state = match self {
+            StateHandle::Sync(handle) => handle.am_state.lock(),
+            #[cfg(feature = "async")]
+            StateHandle::Async(handle) => handle.am_state.lock(),
+        }
+        .map_err(|_| FlexiLoggerError::Poison)?;
+        state.mount_next_linewriter_if_necessary(true)
+    }
+
     pub(crate) fn config(&self) -> Result<FileLogWriterConfig, FlexiLoggerError> {
         let state = match self {
             StateHandle::Sync(handle) => handle.am_state.lock(),
@@ -287,6 +293,20 @@ impl StateHandle {
         .map_err(|_| FlexiLoggerError::Poison)?;
 
         Ok(state.config().clone())
+    }
+
+    pub(super) fn existing_log_files(
+        &self,
+        selector: &LogfileSelector,
+    ) -> Result<Vec<PathBuf>, FlexiLoggerError> {
+        let state = match self {
+            StateHandle::Sync(handle) => handle.am_state.lock(),
+            #[cfg(feature = "async")]
+            StateHandle::Async(handle) => handle.am_state.lock(),
+        }
+        .map_err(|_| FlexiLoggerError::Poison)?;
+
+        Ok(state.existing_log_files(selector))
     }
 
     pub(super) fn validate_logs(&self, expected: &[(&'static str, &'static str, &'static str)]) {

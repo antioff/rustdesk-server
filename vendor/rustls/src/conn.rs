@@ -1,373 +1,361 @@
-use crate::error::Error;
-use crate::key;
-#[cfg(feature = "logging")]
-use crate::log::{debug, error, trace, warn};
-use crate::msgs::alert::AlertMessagePayload;
-use crate::msgs::base::Payload;
-use crate::msgs::deframer::MessageDeframer;
-use crate::msgs::enums::HandshakeType;
-use crate::msgs::enums::{AlertDescription, AlertLevel, ContentType, ProtocolVersion};
-use crate::msgs::fragmenter::MessageFragmenter;
+use alloc::boxed::Box;
+use core::fmt::Debug;
+use core::mem;
+use core::ops::{Deref, DerefMut, Range};
+#[cfg(feature = "std")]
+use std::io;
+
+use crate::common_state::{CommonState, Context, IoState, State, DEFAULT_BUFFER_LIMIT};
+use crate::enums::{AlertDescription, ContentType, ProtocolVersion};
+use crate::error::{Error, PeerMisbehaved};
+use crate::log::trace;
+use crate::msgs::deframer::buffers::{BufferProgress, DeframerVecBuffer, Delocator, Locator};
+use crate::msgs::deframer::handshake::HandshakeDeframer;
+use crate::msgs::deframer::DeframerIter;
 use crate::msgs::handshake::Random;
-use crate::msgs::hsjoiner::HandshakeJoiner;
-use crate::msgs::message::{
-    BorrowedPlainMessage, Message, MessagePayload, OpaqueMessage, PlainMessage,
-};
-#[cfg(feature = "quic")]
-use crate::quic;
-use crate::record_layer;
-use crate::suites::SupportedCipherSuite;
-#[cfg(feature = "tls12")]
-use crate::tls12::ConnectionSecrets;
+use crate::msgs::message::{InboundPlainMessage, Message, MessagePayload};
+use crate::record_layer::Decrypted;
+use crate::suites::{ExtractedSecrets, PartiallyExtractedSecrets};
 use crate::vecbuf::ChunkVecBuffer;
 
-use std::collections::VecDeque;
-use std::convert::TryFrom;
-use std::io;
-use std::mem;
-use std::ops::{Deref, DerefMut};
+pub(crate) mod unbuffered;
 
-/// A client or server connection.
-pub enum Connection {
-    /// A client connection
-    Client(crate::client::ClientConnection),
-    /// A server connection
-    Server(crate::server::ServerConnection),
-}
+#[cfg(feature = "std")]
+mod connection {
+    use alloc::vec::Vec;
+    use core::fmt::Debug;
+    use core::ops::{Deref, DerefMut};
+    use std::io;
 
-impl Connection {
-    /// Read TLS content from `rd`.
-    ///
-    /// See [`ConnectionCommon::read_tls()`] for more information.
-    pub fn read_tls(&mut self, rd: &mut dyn io::Read) -> Result<usize, io::Error> {
-        match self {
-            Connection::Client(conn) => conn.read_tls(rd),
-            Connection::Server(conn) => conn.read_tls(rd),
-        }
+    use crate::common_state::{CommonState, IoState};
+    use crate::error::Error;
+    use crate::msgs::message::OutboundChunks;
+    use crate::suites::ExtractedSecrets;
+    use crate::vecbuf::ChunkVecBuffer;
+    use crate::ConnectionCommon;
+
+    /// A client or server connection.
+    #[derive(Debug)]
+    pub enum Connection {
+        /// A client connection
+        Client(crate::client::ClientConnection),
+        /// A server connection
+        Server(crate::server::ServerConnection),
     }
 
-    /// Returns an object that allows reading plaintext.
-    pub fn reader(&mut self) -> Reader {
-        match self {
-            Connection::Client(conn) => conn.reader(),
-            Connection::Server(conn) => conn.reader(),
-        }
-    }
-
-    /// Returns an object that allows writing plaintext.
-    pub fn writer(&mut self) -> Writer {
-        match self {
-            Connection::Client(conn) => Writer::new(&mut **conn),
-            Connection::Server(conn) => Writer::new(&mut **conn),
-        }
-    }
-
-    /// Processes any new packets read by a previous call to [`Connection::read_tls`].
-    ///
-    /// See [`ConnectionCommon::process_new_packets()`] for more information.
-    pub fn process_new_packets(&mut self) -> Result<IoState, Error> {
-        match self {
-            Connection::Client(conn) => conn.process_new_packets(),
-            Connection::Server(conn) => conn.process_new_packets(),
-        }
-    }
-
-    /// Derives key material from the agreed connection secrets.
-    ///
-    /// See [`ConnectionCommon::export_keying_material()`] for more information.
-    pub fn export_keying_material(
-        &self,
-        output: &mut [u8],
-        label: &[u8],
-        context: Option<&[u8]>,
-    ) -> Result<(), Error> {
-        match self {
-            Connection::Client(conn) => conn.export_keying_material(output, label, context),
-            Connection::Server(conn) => conn.export_keying_material(output, label, context),
-        }
-    }
-
-    /// This function uses `io` to complete any outstanding IO for this connection.
-    ///
-    /// See [`ConnectionCommon::complete_io()`] for more information.
-    pub fn complete_io<T>(&mut self, io: &mut T) -> Result<(usize, usize), io::Error>
-    where
-        Self: Sized,
-        T: io::Read + io::Write,
-    {
-        match self {
-            Connection::Client(conn) => conn.complete_io(io),
-            Connection::Server(conn) => conn.complete_io(io),
-        }
-    }
-}
-
-#[cfg(feature = "quic")]
-impl crate::quic::QuicExt for Connection {
-    fn quic_transport_parameters(&self) -> Option<&[u8]> {
-        match self {
-            Connection::Client(conn) => conn.quic_transport_parameters(),
-            Connection::Server(conn) => conn.quic_transport_parameters(),
-        }
-    }
-
-    fn zero_rtt_keys(&self) -> Option<quic::DirectionalKeys> {
-        match self {
-            Connection::Client(conn) => conn.zero_rtt_keys(),
-            Connection::Server(conn) => conn.zero_rtt_keys(),
-        }
-    }
-
-    fn read_hs(&mut self, plaintext: &[u8]) -> Result<(), Error> {
-        match self {
-            Connection::Client(conn) => conn.read_quic_hs(plaintext),
-            Connection::Server(conn) => conn.read_quic_hs(plaintext),
-        }
-    }
-
-    fn write_hs(&mut self, buf: &mut Vec<u8>) -> Option<quic::KeyChange> {
-        match self {
-            Connection::Client(conn) => quic::write_hs(conn, buf),
-            Connection::Server(conn) => quic::write_hs(conn, buf),
-        }
-    }
-
-    fn alert(&self) -> Option<AlertDescription> {
-        match self {
-            Connection::Client(conn) => conn.alert(),
-            Connection::Server(conn) => conn.alert(),
-        }
-    }
-}
-
-impl Deref for Connection {
-    type Target = CommonState;
-
-    fn deref(&self) -> &Self::Target {
-        match self {
-            Connection::Client(conn) => &conn.common_state,
-            Connection::Server(conn) => &conn.common_state,
-        }
-    }
-}
-
-impl DerefMut for Connection {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        match self {
-            Connection::Client(conn) => &mut conn.common_state,
-            Connection::Server(conn) => &mut conn.common_state,
-        }
-    }
-}
-
-/// Values of this structure are returned from [`Connection::process_new_packets`]
-/// and tell the caller the current I/O state of the TLS connection.
-#[derive(Debug, PartialEq)]
-pub struct IoState {
-    tls_bytes_to_write: usize,
-    plaintext_bytes_to_read: usize,
-    peer_has_closed: bool,
-}
-
-impl IoState {
-    /// How many bytes could be written by [`CommonState::write_tls`] if called
-    /// right now.  A non-zero value implies [`CommonState::wants_write`].
-    pub fn tls_bytes_to_write(&self) -> usize {
-        self.tls_bytes_to_write
-    }
-
-    /// How many plaintext bytes could be obtained via [`std::io::Read`]
-    /// without further I/O.
-    pub fn plaintext_bytes_to_read(&self) -> usize {
-        self.plaintext_bytes_to_read
-    }
-
-    /// True if the peer has sent us a close_notify alert.  This is
-    /// the TLS mechanism to securely half-close a TLS connection,
-    /// and signifies that the peer will not send any further data
-    /// on this connection.
-    ///
-    /// This is also signalled via returning `Ok(0)` from
-    /// [`std::io::Read`], after all the received bytes have been
-    /// retrieved.
-    pub fn peer_has_closed(&self) -> bool {
-        self.peer_has_closed
-    }
-}
-
-/// A structure that implements [`std::io::Read`] for reading plaintext.
-pub struct Reader<'a> {
-    received_plaintext: &'a mut ChunkVecBuffer,
-    peer_cleanly_closed: bool,
-    has_seen_eof: bool,
-}
-
-impl<'a> io::Read for Reader<'a> {
-    /// Obtain plaintext data received from the peer over this TLS connection.
-    ///
-    /// If the peer closes the TLS session cleanly, this returns `Ok(0)`  once all
-    /// the pending data has been read. No further data can be received on that
-    /// connection, so the underlying TCP connection should be half-closed too.
-    ///
-    /// If the peer closes the TLS session uncleanly (a TCP EOF without sending a
-    /// `close_notify` alert) this function returns `Err(ErrorKind::UnexpectedEof.into())`
-    /// once any pending data has been read.
-    ///
-    /// Note that support for `close_notify` varies in peer TLS libraries: many do not
-    /// support it and uncleanly close the TCP connection (this might be
-    /// vulnerable to truncation attacks depending on the application protocol).
-    /// This means applications using rustls must both handle EOF
-    /// from this function, *and* unexpected EOF of the underlying TCP connection.
-    ///
-    /// If there are no bytes to read, this returns `Err(ErrorKind::WouldBlock.into())`.
-    ///
-    /// You may learn the number of bytes available at any time by inspecting
-    /// the return of [`Connection::process_new_packets`].
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let len = self.received_plaintext.read(buf)?;
-
-        if len == 0 && !buf.is_empty() {
-            // No bytes available:
-            match (self.peer_cleanly_closed, self.has_seen_eof) {
-                // cleanly closed; don't care about TCP EOF: express this as Ok(0)
-                (true, _) => {}
-                // unclean closure
-                (false, true) => return Err(io::ErrorKind::UnexpectedEof.into()),
-                // connection still going, but need more data: signal `WouldBlock` so that
-                // the caller knows this
-                (false, false) => return Err(io::ErrorKind::WouldBlock.into()),
+    impl Connection {
+        /// Read TLS content from `rd`.
+        ///
+        /// See [`ConnectionCommon::read_tls()`] for more information.
+        pub fn read_tls(&mut self, rd: &mut dyn io::Read) -> Result<usize, io::Error> {
+            match self {
+                Self::Client(conn) => conn.read_tls(rd),
+                Self::Server(conn) => conn.read_tls(rd),
             }
         }
 
-        Ok(len)
-    }
+        /// Writes TLS messages to `wr`.
+        ///
+        /// See [`ConnectionCommon::write_tls()`] for more information.
+        pub fn write_tls(&mut self, wr: &mut dyn io::Write) -> Result<usize, io::Error> {
+            self.sendable_tls.write_to(wr)
+        }
 
-    /// Obtain plaintext data received from the peer over this TLS connection.
-    ///
-    /// If the peer closes the TLS session, this returns `Ok(())` without filling
-    /// any more of the buffer once all the pending data has been read. No further
-    /// data can be received on that connection, so the underlying TCP connection
-    /// should be half-closed too.
-    ///
-    /// If the peer closes the TLS session uncleanly (a TCP EOF without sending a
-    /// `close_notify` alert) this function returns `Err(ErrorKind::UnexpectedEof.into())`
-    /// once any pending data has been read.
-    ///
-    /// Note that support for `close_notify` varies in peer TLS libraries: many do not
-    /// support it and uncleanly close the TCP connection (this might be
-    /// vulnerable to truncation attacks depending on the application protocol).
-    /// This means applications using rustls must both handle EOF
-    /// from this function, *and* unexpected EOF of the underlying TCP connection.
-    ///
-    /// If there are no bytes to read, this returns `Err(ErrorKind::WouldBlock.into())`.
-    ///
-    /// You may learn the number of bytes available at any time by inspecting
-    /// the return of [`Connection::process_new_packets`].
-    #[cfg(read_buf)]
-    fn read_buf(&mut self, buf: &mut io::ReadBuf<'_>) -> io::Result<()> {
-        let before = buf.filled_len();
-        self.received_plaintext.read_buf(buf)?;
-        let len = buf.filled_len() - before;
-
-        if len == 0 && buf.capacity() > 0 {
-            // No bytes available:
-            match (self.peer_cleanly_closed, self.has_seen_eof) {
-                // cleanly closed; don't care about TCP EOF: express this as Ok(0)
-                (true, _) => {}
-                // unclean closure
-                (false, true) => return Err(io::ErrorKind::UnexpectedEof.into()),
-                // connection still going, but need more data: signal `WouldBlock` so that
-                // the caller knows this
-                (false, false) => return Err(io::ErrorKind::WouldBlock.into()),
+        /// Returns an object that allows reading plaintext.
+        pub fn reader(&mut self) -> Reader<'_> {
+            match self {
+                Self::Client(conn) => conn.reader(),
+                Self::Server(conn) => conn.reader(),
             }
         }
 
-        Ok(())
-    }
-}
-
-/// Internal trait implemented by the [`ServerConnection`]/[`ClientConnection`]
-/// allowing them to be the subject of a [`Writer`].
-pub trait PlaintextSink {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize>;
-    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize>;
-    fn flush(&mut self) -> io::Result<()>;
-}
-
-impl<T> PlaintextSink for ConnectionCommon<T> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        Ok(self.send_some_plaintext(buf))
-    }
-
-    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
-        let mut sz = 0;
-        for buf in bufs {
-            sz += self.send_some_plaintext(buf);
+        /// Returns an object that allows writing plaintext.
+        pub fn writer(&mut self) -> Writer<'_> {
+            match self {
+                Self::Client(conn) => Writer::new(&mut **conn),
+                Self::Server(conn) => Writer::new(&mut **conn),
+            }
         }
-        Ok(sz)
+
+        /// Processes any new packets read by a previous call to [`Connection::read_tls`].
+        ///
+        /// See [`ConnectionCommon::process_new_packets()`] for more information.
+        pub fn process_new_packets(&mut self) -> Result<IoState, Error> {
+            match self {
+                Self::Client(conn) => conn.process_new_packets(),
+                Self::Server(conn) => conn.process_new_packets(),
+            }
+        }
+
+        /// Derives key material from the agreed connection secrets.
+        ///
+        /// See [`ConnectionCommon::export_keying_material()`] for more information.
+        pub fn export_keying_material<T: AsMut<[u8]>>(
+            &self,
+            output: T,
+            label: &[u8],
+            context: Option<&[u8]>,
+        ) -> Result<T, Error> {
+            match self {
+                Self::Client(conn) => conn.export_keying_material(output, label, context),
+                Self::Server(conn) => conn.export_keying_material(output, label, context),
+            }
+        }
+
+        /// This function uses `io` to complete any outstanding IO for this connection.
+        ///
+        /// See [`ConnectionCommon::complete_io()`] for more information.
+        pub fn complete_io<T>(&mut self, io: &mut T) -> Result<(usize, usize), io::Error>
+        where
+            Self: Sized,
+            T: io::Read + io::Write,
+        {
+            match self {
+                Self::Client(conn) => conn.complete_io(io),
+                Self::Server(conn) => conn.complete_io(io),
+            }
+        }
+
+        /// Extract secrets, so they can be used when configuring kTLS, for example.
+        /// Should be used with care as it exposes secret key material.
+        pub fn dangerous_extract_secrets(self) -> Result<ExtractedSecrets, Error> {
+            match self {
+                Self::Client(client) => client.dangerous_extract_secrets(),
+                Self::Server(server) => server.dangerous_extract_secrets(),
+            }
+        }
+
+        /// Sets a limit on the internal buffers
+        ///
+        /// See [`ConnectionCommon::set_buffer_limit()`] for more information.
+        pub fn set_buffer_limit(&mut self, limit: Option<usize>) {
+            match self {
+                Self::Client(client) => client.set_buffer_limit(limit),
+                Self::Server(server) => server.set_buffer_limit(limit),
+            }
+        }
+
+        /// Sends a TLS1.3 `key_update` message to refresh a connection's keys
+        ///
+        /// See [`ConnectionCommon::refresh_traffic_keys()`] for more information.
+        pub fn refresh_traffic_keys(&mut self) -> Result<(), Error> {
+            match self {
+                Self::Client(client) => client.refresh_traffic_keys(),
+                Self::Server(server) => server.refresh_traffic_keys(),
+            }
+        }
     }
 
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+    impl Deref for Connection {
+        type Target = CommonState;
+
+        fn deref(&self) -> &Self::Target {
+            match self {
+                Self::Client(conn) => &conn.core.common_state,
+                Self::Server(conn) => &conn.core.common_state,
+            }
+        }
     }
-}
 
-/// A structure that implements [`std::io::Write`] for writing plaintext.
-pub struct Writer<'a> {
-    sink: &'a mut dyn PlaintextSink,
-}
+    impl DerefMut for Connection {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            match self {
+                Self::Client(conn) => &mut conn.core.common_state,
+                Self::Server(conn) => &mut conn.core.common_state,
+            }
+        }
+    }
 
-impl<'a> Writer<'a> {
-    /// Create a new Writer.
+    /// A structure that implements [`std::io::Read`] for reading plaintext.
+    pub struct Reader<'a> {
+        pub(super) received_plaintext: &'a mut ChunkVecBuffer,
+        pub(super) has_received_close_notify: bool,
+        pub(super) has_seen_eof: bool,
+    }
+
+    impl Reader<'_> {
+        /// Check the connection's state if no bytes are available for reading.
+        fn check_no_bytes_state(&self) -> io::Result<()> {
+            match (self.has_received_close_notify, self.has_seen_eof) {
+                // cleanly closed; don't care about TCP EOF: express this as Ok(0)
+                (true, _) => Ok(()),
+                // unclean closure
+                (false, true) => Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    UNEXPECTED_EOF_MESSAGE,
+                )),
+                // connection still going, but needs more data: signal `WouldBlock` so that
+                // the caller knows this
+                (false, false) => Err(io::ErrorKind::WouldBlock.into()),
+            }
+        }
+    }
+
+    impl io::Read for Reader<'_> {
+        /// Obtain plaintext data received from the peer over this TLS connection.
+        ///
+        /// If the peer closes the TLS session cleanly, this returns `Ok(0)`  once all
+        /// the pending data has been read. No further data can be received on that
+        /// connection, so the underlying TCP connection should be half-closed too.
+        ///
+        /// If the peer closes the TLS session uncleanly (a TCP EOF without sending a
+        /// `close_notify` alert) this function returns a `std::io::Error` of type
+        /// `ErrorKind::UnexpectedEof` once any pending data has been read.
+        ///
+        /// Note that support for `close_notify` varies in peer TLS libraries: many do not
+        /// support it and uncleanly close the TCP connection (this might be
+        /// vulnerable to truncation attacks depending on the application protocol).
+        /// This means applications using rustls must both handle EOF
+        /// from this function, *and* unexpected EOF of the underlying TCP connection.
+        ///
+        /// If there are no bytes to read, this returns `Err(ErrorKind::WouldBlock.into())`.
+        ///
+        /// You may learn the number of bytes available at any time by inspecting
+        /// the return of [`Connection::process_new_packets`].
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let len = self.received_plaintext.read(buf)?;
+            if len > 0 || buf.is_empty() {
+                return Ok(len);
+            }
+
+            self.check_no_bytes_state()
+                .map(|()| len)
+        }
+
+        /// Obtain plaintext data received from the peer over this TLS connection.
+        ///
+        /// If the peer closes the TLS session, this returns `Ok(())` without filling
+        /// any more of the buffer once all the pending data has been read. No further
+        /// data can be received on that connection, so the underlying TCP connection
+        /// should be half-closed too.
+        ///
+        /// If the peer closes the TLS session uncleanly (a TCP EOF without sending a
+        /// `close_notify` alert) this function returns a `std::io::Error` of type
+        /// `ErrorKind::UnexpectedEof` once any pending data has been read.
+        ///
+        /// Note that support for `close_notify` varies in peer TLS libraries: many do not
+        /// support it and uncleanly close the TCP connection (this might be
+        /// vulnerable to truncation attacks depending on the application protocol).
+        /// This means applications using rustls must both handle EOF
+        /// from this function, *and* unexpected EOF of the underlying TCP connection.
+        ///
+        /// If there are no bytes to read, this returns `Err(ErrorKind::WouldBlock.into())`.
+        ///
+        /// You may learn the number of bytes available at any time by inspecting
+        /// the return of [`Connection::process_new_packets`].
+        #[cfg(read_buf)]
+        fn read_buf(&mut self, mut cursor: core::io::BorrowedCursor<'_>) -> io::Result<()> {
+            let before = cursor.written();
+            self.received_plaintext
+                .read_buf(cursor.reborrow())?;
+            let len = cursor.written() - before;
+            if len > 0 || cursor.capacity() == 0 {
+                return Ok(());
+            }
+
+            self.check_no_bytes_state()
+        }
+    }
+
+    const UNEXPECTED_EOF_MESSAGE: &str =
+        "peer closed connection without sending TLS close_notify: \
+https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof";
+
+    /// A structure that implements [`std::io::Write`] for writing plaintext.
+    pub struct Writer<'a> {
+        sink: &'a mut dyn PlaintextSink,
+    }
+
+    impl<'a> Writer<'a> {
+        /// Create a new Writer.
+        ///
+        /// This is not an external interface.  Get one of these objects
+        /// from [`Connection::writer`].
+        pub(crate) fn new(sink: &'a mut dyn PlaintextSink) -> Self {
+            Writer { sink }
+        }
+    }
+
+    impl io::Write for Writer<'_> {
+        /// Send the plaintext `buf` to the peer, encrypting
+        /// and authenticating it.  Once this function succeeds
+        /// you should call [`Connection::write_tls`] which will output the
+        /// corresponding TLS records.
+        ///
+        /// This function buffers plaintext sent before the
+        /// TLS handshake completes, and sends it as soon
+        /// as it can.  See [`ConnectionCommon::set_buffer_limit`] to control
+        /// the size of this buffer.
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.sink.write(buf)
+        }
+
+        fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+            self.sink.write_vectored(bufs)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.sink.flush()
+        }
+    }
+
+    /// Internal trait implemented by the [`ServerConnection`]/[`ClientConnection`]
+    /// allowing them to be the subject of a [`Writer`].
     ///
-    /// This is not an external interface.  Get one of these objects
-    /// from [`Connection::writer`].
-    #[doc(hidden)]
-    pub fn new(sink: &'a mut dyn PlaintextSink) -> Writer<'a> {
-        Writer { sink }
+    /// [`ServerConnection`]: crate::ServerConnection
+    /// [`ClientConnection`]: crate::ClientConnection
+    pub(crate) trait PlaintextSink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize>;
+        fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize>;
+        fn flush(&mut self) -> io::Result<()>;
+    }
+
+    impl<T> PlaintextSink for ConnectionCommon<T> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let len = self
+                .core
+                .common_state
+                .buffer_plaintext(buf.into(), &mut self.sendable_plaintext);
+            self.core.maybe_refresh_traffic_keys();
+            Ok(len)
+        }
+
+        fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+            let payload_owner: Vec<&[u8]>;
+            let payload = match bufs.len() {
+                0 => return Ok(0),
+                1 => OutboundChunks::Single(bufs[0].deref()),
+                _ => {
+                    payload_owner = bufs
+                        .iter()
+                        .map(|io_slice| io_slice.deref())
+                        .collect();
+
+                    OutboundChunks::new(&payload_owner)
+                }
+            };
+            let len = self
+                .core
+                .common_state
+                .buffer_plaintext(payload, &mut self.sendable_plaintext);
+            self.core.maybe_refresh_traffic_keys();
+            Ok(len)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
     }
 }
 
-impl<'a> io::Write for Writer<'a> {
-    /// Send the plaintext `buf` to the peer, encrypting
-    /// and authenticating it.  Once this function succeeds
-    /// you should call [`CommonState::write_tls`] which will output the
-    /// corresponding TLS records.
-    ///
-    /// This function buffers plaintext sent before the
-    /// TLS handshake completes, and sends it as soon
-    /// as it can.  See [`CommonState::set_buffer_limit`] to control
-    /// the size of this buffer.
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.sink.write(buf)
-    }
-
-    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
-        self.sink.write_vectored(bufs)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.sink.flush()
-    }
-}
-
-#[derive(Copy, Clone, Eq, PartialEq)]
-pub(crate) enum Protocol {
-    Tcp,
-    #[cfg(feature = "quic")]
-    Quic,
-}
+#[cfg(feature = "std")]
+pub use connection::{Connection, Reader, Writer};
 
 #[derive(Debug)]
 pub(crate) struct ConnectionRandoms {
     pub(crate) client: [u8; 32],
     pub(crate) server: [u8; 32],
 }
-
-/// How many ChangeCipherSpec messages we accept and drop in TLS1.3 handshakes.
-/// The spec says 1, but implementations (namely the boringssl test suite) get
-/// this wrong.  BoringSSL itself accepts up to 32.
-static TLS13_MAX_DROPPED_CCS: u8 = 2u8;
 
 impl ConnectionRandoms {
     pub(crate) fn new(client: Random, server: Random) -> Self {
@@ -378,55 +366,178 @@ impl ConnectionRandoms {
     }
 }
 
-// --- Common (to client and server) connection functions ---
-
-fn is_valid_ccs(msg: &OpaqueMessage) -> bool {
-    // nb. this is prior to the record layer, so is unencrypted. see
-    // third paragraph of section 5 in RFC8446.
-    msg.typ == ContentType::ChangeCipherSpec && msg.payload.0 == [0x01]
-}
-
-enum Limit {
-    Yes,
-    No,
-}
-
 /// Interface shared by client and server connections.
 pub struct ConnectionCommon<Data> {
-    state: Result<Box<dyn State<Data>>, Error>,
-    pub(crate) data: Data,
-    pub(crate) common_state: CommonState,
-    message_deframer: MessageDeframer,
-    handshake_joiner: HandshakeJoiner,
+    pub(crate) core: ConnectionCore<Data>,
+    deframer_buffer: DeframerVecBuffer,
+    sendable_plaintext: ChunkVecBuffer,
 }
 
 impl<Data> ConnectionCommon<Data> {
-    pub(crate) fn new(state: Box<dyn State<Data>>, data: Data, common_state: CommonState) -> Self {
-        Self {
-            state: Ok(state),
-            data,
-            common_state,
-            message_deframer: MessageDeframer::new(),
-            handshake_joiner: HandshakeJoiner::new(),
-        }
+    /// Processes any new packets read by a previous call to
+    /// [`Connection::read_tls`].
+    ///
+    /// Errors from this function relate to TLS protocol errors, and
+    /// are fatal to the connection.  Future calls after an error will do
+    /// no new work and will return the same error. After an error is
+    /// received from [`process_new_packets`], you should not call [`read_tls`]
+    /// any more (it will fill up buffers to no purpose). However, you
+    /// may call the other methods on the connection, including `write`,
+    /// `send_close_notify`, and `write_tls`. Most likely you will want to
+    /// call `write_tls` to send any alerts queued by the error and then
+    /// close the underlying connection.
+    ///
+    /// Success from this function comes with some sundry state data
+    /// about the connection.
+    ///
+    /// [`read_tls`]: Connection::read_tls
+    /// [`process_new_packets`]: Connection::process_new_packets
+    #[inline]
+    pub fn process_new_packets(&mut self) -> Result<IoState, Error> {
+        self.core
+            .process_new_packets(&mut self.deframer_buffer, &mut self.sendable_plaintext)
     }
 
+    /// Derives key material from the agreed connection secrets.
+    ///
+    /// This function fills in `output` with `output.len()` bytes of key
+    /// material derived from the master session secret using `label`
+    /// and `context` for diversification. Ownership of the buffer is taken
+    /// by the function and returned via the Ok result to ensure no key
+    /// material leaks if the function fails.
+    ///
+    /// See RFC5705 for more details on what this does and is for.
+    ///
+    /// For TLS1.3 connections, this function does not use the
+    /// "early" exporter at any point.
+    ///
+    /// This function fails if called prior to the handshake completing;
+    /// check with [`CommonState::is_handshaking`] first.
+    ///
+    /// This function fails if `output.len()` is zero.
+    #[inline]
+    pub fn export_keying_material<T: AsMut<[u8]>>(
+        &self,
+        output: T,
+        label: &[u8],
+        context: Option<&[u8]>,
+    ) -> Result<T, Error> {
+        self.core
+            .export_keying_material(output, label, context)
+    }
+
+    /// Extract secrets, so they can be used when configuring kTLS, for example.
+    /// Should be used with care as it exposes secret key material.
+    pub fn dangerous_extract_secrets(self) -> Result<ExtractedSecrets, Error> {
+        if !self.enable_secret_extraction {
+            return Err(Error::General("Secret extraction is disabled".into()));
+        }
+
+        let st = self.core.state?;
+
+        let record_layer = self.core.common_state.record_layer;
+        let PartiallyExtractedSecrets { tx, rx } = st.extract_secrets()?;
+        Ok(ExtractedSecrets {
+            tx: (record_layer.write_seq(), tx),
+            rx: (record_layer.read_seq(), rx),
+        })
+    }
+
+    /// Sets a limit on the internal buffers used to buffer
+    /// unsent plaintext (prior to completing the TLS handshake)
+    /// and unsent TLS records.  This limit acts only on application
+    /// data written through [`Connection::writer`].
+    ///
+    /// By default the limit is 64KB.  The limit can be set
+    /// at any time, even if the current buffer use is higher.
+    ///
+    /// [`None`] means no limit applies, and will mean that written
+    /// data is buffered without bound -- it is up to the application
+    /// to appropriately schedule its plaintext and TLS writes to bound
+    /// memory usage.
+    ///
+    /// For illustration: `Some(1)` means a limit of one byte applies:
+    /// [`Connection::writer`] will accept only one byte, encrypt it and
+    /// add a TLS header.  Once this is sent via [`Connection::write_tls`],
+    /// another byte may be sent.
+    ///
+    /// # Internal write-direction buffering
+    /// rustls has two buffers whose size are bounded by this setting:
+    ///
+    /// ## Buffering of unsent plaintext data prior to handshake completion
+    ///
+    /// Calls to [`Connection::writer`] before or during the handshake
+    /// are buffered (up to the limit specified here).  Once the
+    /// handshake completes this data is encrypted and the resulting
+    /// TLS records are added to the outgoing buffer.
+    ///
+    /// ## Buffering of outgoing TLS records
+    ///
+    /// This buffer is used to store TLS records that rustls needs to
+    /// send to the peer.  It is used in these two circumstances:
+    ///
+    /// - by [`Connection::process_new_packets`] when a handshake or alert
+    ///   TLS record needs to be sent.
+    /// - by [`Connection::writer`] post-handshake: the plaintext is
+    ///   encrypted and the resulting TLS record is buffered.
+    ///
+    /// This buffer is emptied by [`Connection::write_tls`].
+    ///
+    /// [`Connection::writer`]: crate::Connection::writer
+    /// [`Connection::write_tls`]: crate::Connection::write_tls
+    /// [`Connection::process_new_packets`]: crate::Connection::process_new_packets
+    pub fn set_buffer_limit(&mut self, limit: Option<usize>) {
+        self.sendable_plaintext.set_limit(limit);
+        self.sendable_tls.set_limit(limit);
+    }
+
+    /// Sends a TLS1.3 `key_update` message to refresh a connection's keys.
+    ///
+    /// This call refreshes our encryption keys. Once the peer receives the message,
+    /// it refreshes _its_ encryption and decryption keys and sends a response.
+    /// Once we receive that response, we refresh our decryption keys to match.
+    /// At the end of this process, keys in both directions have been refreshed.
+    ///
+    /// Note that this process does not happen synchronously: this call just
+    /// arranges that the `key_update` message will be included in the next
+    /// `write_tls` output.
+    ///
+    /// This fails with `Error::HandshakeNotComplete` if called before the initial
+    /// handshake is complete, or if a version prior to TLS1.3 is negotiated.
+    ///
+    /// # Usage advice
+    /// Note that other implementations (including rustls) may enforce limits on
+    /// the number of `key_update` messages allowed on a given connection to prevent
+    /// denial of service.  Therefore, this should be called sparingly.
+    ///
+    /// rustls implicitly and automatically refreshes traffic keys when needed
+    /// according to the selected cipher suite's cryptographic constraints.  There
+    /// is therefore no need to call this manually to avoid cryptographic keys
+    /// "wearing out".
+    ///
+    /// The main reason to call this manually is to roll keys when it is known
+    /// a connection will be idle for a long period.
+    pub fn refresh_traffic_keys(&mut self) -> Result<(), Error> {
+        self.core.refresh_traffic_keys()
+    }
+}
+
+#[cfg(feature = "std")]
+impl<Data> ConnectionCommon<Data> {
     /// Returns an object that allows reading plaintext.
-    pub fn reader(&mut self) -> Reader {
+    pub fn reader(&mut self) -> Reader<'_> {
+        let common = &mut self.core.common_state;
         Reader {
-            received_plaintext: &mut self.common_state.received_plaintext,
-            /// Are we done? i.e., have we processed all received messages, and received a
-            /// close_notify to indicate that no new messages will arrive?
-            peer_cleanly_closed: self
-                .common_state
-                .has_received_close_notify
-                && !self.message_deframer.has_pending(),
-            has_seen_eof: self.common_state.has_seen_eof,
+            received_plaintext: &mut common.received_plaintext,
+            // Are we done? i.e., have we processed all received messages, and received a
+            // close_notify to indicate that no new messages will arrive?
+            has_received_close_notify: common.has_received_close_notify,
+            has_seen_eof: common.has_seen_eof,
         }
     }
 
     /// Returns an object that allows writing plaintext.
-    pub fn writer(&mut self) -> Writer {
+    pub fn writer(&mut self) -> Writer<'_> {
         Writer::new(self)
     }
 
@@ -456,7 +567,7 @@ impl<Data> ConnectionCommon<Data> {
     /// [`is_handshaking`]: CommonState::is_handshaking
     /// [`wants_read`]: CommonState::wants_read
     /// [`wants_write`]: CommonState::wants_write
-    /// [`write_tls`]: CommonState::write_tls
+    /// [`write_tls`]: ConnectionCommon::write_tls
     /// [`read_tls`]: ConnectionCommon::read_tls
     /// [`process_new_packets`]: ConnectionCommon::process_new_packets
     pub fn complete_io<T>(&mut self, io: &mut T) -> Result<(usize, usize), io::Error>
@@ -464,24 +575,48 @@ impl<Data> ConnectionCommon<Data> {
         Self: Sized,
         T: io::Read + io::Write,
     {
-        let until_handshaked = self.is_handshaking();
         let mut eof = false;
         let mut wrlen = 0;
         let mut rdlen = 0;
 
         loop {
-            while self.wants_write() {
-                wrlen += self.write_tls(io)?;
+            let until_handshaked = self.is_handshaking();
+
+            if !self.wants_write() && !self.wants_read() {
+                // We will make no further progress.
+                return Ok((rdlen, wrlen));
             }
+
+            while self.wants_write() {
+                match self.write_tls(io)? {
+                    0 => {
+                        io.flush()?;
+                        return Ok((rdlen, wrlen)); // EOF.
+                    }
+                    n => wrlen += n,
+                }
+            }
+            io.flush()?;
 
             if !until_handshaked && wrlen > 0 {
                 return Ok((rdlen, wrlen));
             }
 
-            if !eof && self.wants_read() {
-                match self.read_tls(io)? {
-                    0 => eof = true,
-                    n => rdlen += n,
+            while !eof && self.wants_read() {
+                let read_size = match self.read_tls(io) {
+                    Ok(0) => {
+                        eof = true;
+                        Some(0)
+                    }
+                    Ok(n) => {
+                        rdlen += n;
+                        Some(n)
+                    }
+                    Err(ref err) if err.kind() == io::ErrorKind::Interrupted => None, // nothing to do
+                    Err(err) => return Err(err),
+                };
+                if read_size.is_some() {
+                    break;
                 }
             }
 
@@ -492,10 +627,18 @@ impl<Data> ConnectionCommon<Data> {
                     // try a last-gasp write -- but don't predate the primary
                     // error.
                     let _ignored = self.write_tls(io);
+                    let _ignored = io.flush();
 
                     return Err(io::Error::new(io::ErrorKind::InvalidData, e));
                 }
             };
+
+            // if we're doing IO until handshaked, and we believe we've finished handshaking,
+            // but process_new_packets() has queued TLS data to send, loop around again to write
+            // the queued messages.
+            if until_handshaked && !self.is_handshaking() && self.wants_write() {
+                continue;
+            }
 
             match (eof, until_handshaked, self.is_handshaking()) {
                 (_, true, false) => return Ok((rdlen, wrlen)),
@@ -510,567 +653,74 @@ impl<Data> ConnectionCommon<Data> {
     ///
     /// This is a shortcut to the `process_new_packets()` -> `process_msg()` ->
     /// `process_handshake_messages()` path, specialized for the first handshake message.
-    pub(crate) fn first_handshake_message(&mut self) -> Result<Option<Message>, Error> {
-        if self.message_deframer.desynced {
-            return Err(Error::CorruptMessage);
+    pub(crate) fn first_handshake_message(&mut self) -> Result<Option<Message<'static>>, Error> {
+        let mut buffer_progress = self.core.hs_deframer.progress();
+
+        let res = self
+            .core
+            .deframe(
+                None,
+                self.deframer_buffer.filled_mut(),
+                &mut buffer_progress,
+            )
+            .map(|opt| opt.map(|pm| Message::try_from(pm).map(|m| m.into_owned())));
+
+        match res? {
+            Some(Ok(msg)) => {
+                self.deframer_buffer
+                    .discard(buffer_progress.take_discard());
+                Ok(Some(msg))
+            }
+            Some(Err(err)) => Err(self.send_fatal_alert(AlertDescription::DecodeError, err)),
+            None => Ok(None),
         }
-
-        let msg = match self.message_deframer.frames.pop_front() {
-            Some(msg) => msg,
-            None => return Ok(None),
-        };
-
-        let msg = msg.into_plain_message();
-        if !self.handshake_joiner.want_message(&msg) {
-            return Err(Error::CorruptMessagePayload(ContentType::Handshake));
-        }
-
-        if self
-            .handshake_joiner
-            .take_message(msg)
-            .is_none()
-        {
-            self.common_state
-                .send_fatal_alert(AlertDescription::DecodeError);
-            return Err(Error::CorruptMessagePayload(ContentType::Handshake));
-        }
-
-        self.common_state.aligned_handshake = self.handshake_joiner.is_empty();
-        Ok(self.handshake_joiner.frames.pop_front())
     }
 
     pub(crate) fn replace_state(&mut self, new: Box<dyn State<Data>>) {
-        self.state = Ok(new);
+        self.core.state = Ok(new);
     }
 
-    fn process_msg(
-        &mut self,
-        msg: OpaqueMessage,
-        state: Box<dyn State<Data>>,
-    ) -> Result<Box<dyn State<Data>>, Error> {
-        // Drop CCS messages during handshake in TLS1.3
-        if msg.typ == ContentType::ChangeCipherSpec
-            && !self
-                .common_state
-                .may_receive_application_data
-            && self.common_state.is_tls13()
-        {
-            if !is_valid_ccs(&msg)
-                || self.common_state.received_middlebox_ccs > TLS13_MAX_DROPPED_CCS
-            {
-                // "An implementation which receives any other change_cipher_spec value or
-                //  which receives a protected change_cipher_spec record MUST abort the
-                //  handshake with an "unexpected_message" alert."
-                self.common_state
-                    .send_fatal_alert(AlertDescription::UnexpectedMessage);
-                return Err(Error::PeerMisbehavedError(
-                    "illegal middlebox CCS received".into(),
-                ));
-            } else {
-                self.common_state.received_middlebox_ccs += 1;
-                trace!("Dropping CCS");
-                return Ok(state);
-            }
-        }
-
-        // Decrypt if demanded by current state.
-        let msg = match self
-            .common_state
-            .record_layer
-            .is_decrypting()
-        {
-            true => match self.common_state.decrypt_incoming(msg) {
-                Ok(None) => {
-                    // message dropped
-                    return Ok(state);
-                }
-                Err(e) => {
-                    return Err(e);
-                }
-                Ok(Some(msg)) => msg,
-            },
-            false => msg.into_plain_message(),
-        };
-
-        // For handshake messages, we need to join them before parsing
-        // and processing.
-        if self.handshake_joiner.want_message(&msg) {
-            // First decryptable handshake message concludes trial decryption
-            self.common_state
-                .record_layer
-                .finish_trial_decryption();
-
-            self.handshake_joiner
-                .take_message(msg)
-                .ok_or_else(|| {
-                    self.common_state
-                        .send_fatal_alert(AlertDescription::DecodeError);
-                    Error::CorruptMessagePayload(ContentType::Handshake)
-                })?;
-            return self.process_new_handshake_messages(state);
-        }
-
-        // Now we can fully parse the message payload.
-        let msg = Message::try_from(msg)?;
-
-        // For alerts, we have separate logic.
-        if let MessagePayload::Alert(alert) = &msg.payload {
-            self.common_state.process_alert(alert)?;
-            return Ok(state);
-        }
-
-        self.common_state
-            .process_main_protocol(msg, state, &mut self.data)
-    }
-
-    /// Processes any new packets read by a previous call to
-    /// [`Connection::read_tls`].
+    /// Read TLS content from `rd` into the internal buffer.
     ///
-    /// Errors from this function relate to TLS protocol errors, and
-    /// are fatal to the connection.  Future calls after an error will do
-    /// no new work and will return the same error. After an error is
-    /// received from [`process_new_packets`], you should not call [`read_tls`]
-    /// any more (it will fill up buffers to no purpose). However, you
-    /// may call the other methods on the connection, including `write`,
-    /// `send_close_notify`, and `write_tls`. Most likely you will want to
-    /// call `write_tls` to send any alerts queued by the error and then
-    /// close the underlying connection.
+    /// Due to the internal buffering, `rd` can supply TLS messages in arbitrary-sized chunks (like
+    /// a socket or pipe might).
     ///
-    /// Success from this function comes with some sundry state data
-    /// about the connection.
+    /// You should call [`process_new_packets()`] each time a call to this function succeeds in order
+    /// to empty the incoming TLS data buffer.
     ///
-    /// [`read_tls`]: Connection::read_tls
-    /// [`process_new_packets`]: Connection::process_new_packets
-    pub fn process_new_packets(&mut self) -> Result<IoState, Error> {
-        let mut state = match mem::replace(&mut self.state, Err(Error::HandshakeNotComplete)) {
-            Ok(state) => state,
-            Err(e) => {
-                self.state = Err(e.clone());
-                return Err(e);
-            }
-        };
-
-        if self.message_deframer.desynced {
-            return Err(Error::CorruptMessage);
-        }
-
-        while let Some(msg) = self.message_deframer.frames.pop_front() {
-            match self.process_msg(msg, state) {
-                Ok(new) => state = new,
-                Err(e) => {
-                    self.state = Err(e.clone());
-                    return Err(e);
-                }
-            }
-        }
-
-        self.state = Ok(state);
-        Ok(self.common_state.current_io_state())
-    }
-
-    fn process_new_handshake_messages(
-        &mut self,
-        mut state: Box<dyn State<Data>>,
-    ) -> Result<Box<dyn State<Data>>, Error> {
-        self.common_state.aligned_handshake = self.handshake_joiner.is_empty();
-        while let Some(msg) = self.handshake_joiner.frames.pop_front() {
-            state = self
-                .common_state
-                .process_main_protocol(msg, state, &mut self.data)?;
-        }
-
-        Ok(state)
-    }
-
-    pub(crate) fn send_some_plaintext(&mut self, buf: &[u8]) -> usize {
-        if let Ok(st) = &mut self.state {
-            st.perhaps_write_key_update(&mut self.common_state);
-        }
-        self.common_state
-            .send_some_plaintext(buf)
-    }
-
-    /// Read TLS content from `rd`.  This method does internal
-    /// buffering, so `rd` can supply TLS messages in arbitrary-
-    /// sized chunks (like a socket or pipe might).
+    /// This function returns `Ok(0)` when the underlying `rd` does so. This typically happens when
+    /// a socket is cleanly closed, or a file is at EOF. Errors may result from the IO done through
+    /// `rd`; additionally, errors of `ErrorKind::Other` are emitted to signal backpressure:
     ///
-    /// You should call [`process_new_packets`] each time a call to
-    /// this function succeeds.
+    /// * In order to empty the incoming TLS data buffer, you should call [`process_new_packets()`]
+    ///   each time a call to this function succeeds.
+    /// * In order to empty the incoming plaintext data buffer, you should empty it through
+    ///   the [`reader()`] after the call to [`process_new_packets()`].
     ///
-    /// The returned error only relates to IO on `rd`.  TLS-level
-    /// errors are emitted from [`process_new_packets`].
+    /// This function also returns `Ok(0)` once a `close_notify` alert has been successfully
+    /// received.  No additional data is ever read in this state.
     ///
-    /// This function returns `Ok(0)` when the underlying `rd` does
-    /// so.  This typically happens when a socket is cleanly closed,
-    /// or a file is at EOF.
-    ///
-    /// [`process_new_packets`]: Connection::process_new_packets
+    /// [`process_new_packets()`]: ConnectionCommon::process_new_packets
+    /// [`reader()`]: ConnectionCommon::reader
     pub fn read_tls(&mut self, rd: &mut dyn io::Read) -> Result<usize, io::Error> {
-        let res = self.message_deframer.read(rd);
+        if self.received_plaintext.is_full() {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "received plaintext buffer full",
+            ));
+        }
+
+        if self.has_received_close_notify {
+            return Ok(0);
+        }
+
+        let res = self
+            .deframer_buffer
+            .read(rd, self.core.hs_deframer.is_active());
         if let Ok(0) = res {
-            self.common_state.has_seen_eof = true;
+            self.has_seen_eof = true;
         }
         res
-    }
-
-    /// Derives key material from the agreed connection secrets.
-    ///
-    /// This function fills in `output` with `output.len()` bytes of key
-    /// material derived from the master session secret using `label`
-    /// and `context` for diversification.
-    ///
-    /// See RFC5705 for more details on what this does and is for.
-    ///
-    /// For TLS1.3 connections, this function does not use the
-    /// "early" exporter at any point.
-    ///
-    /// This function fails if called prior to the handshake completing;
-    /// check with [`CommonState::is_handshaking`] first.
-    pub fn export_keying_material(
-        &self,
-        output: &mut [u8],
-        label: &[u8],
-        context: Option<&[u8]>,
-    ) -> Result<(), Error> {
-        match self.state.as_ref() {
-            Ok(st) => st.export_keying_material(output, label, context),
-            Err(e) => Err(e.clone()),
-        }
-    }
-}
-
-#[cfg(feature = "quic")]
-impl<Data> ConnectionCommon<Data> {
-    pub(crate) fn read_quic_hs(&mut self, plaintext: &[u8]) -> Result<(), Error> {
-        let state = match mem::replace(&mut self.state, Err(Error::HandshakeNotComplete)) {
-            Ok(state) => state,
-            Err(e) => {
-                self.state = Err(e.clone());
-                return Err(e);
-            }
-        };
-
-        let msg = PlainMessage {
-            typ: ContentType::Handshake,
-            version: ProtocolVersion::TLSv1_3,
-            payload: Payload::new(plaintext.to_vec()),
-        };
-
-        if self
-            .handshake_joiner
-            .take_message(msg)
-            .is_none()
-        {
-            self.common_state.quic.alert = Some(AlertDescription::DecodeError);
-            return Err(Error::CorruptMessage);
-        }
-
-        self.process_new_handshake_messages(state)
-            .map(|state| self.state = Ok(state))
-    }
-}
-
-impl<T> Deref for ConnectionCommon<T> {
-    type Target = CommonState;
-
-    fn deref(&self) -> &Self::Target {
-        &self.common_state
-    }
-}
-
-impl<T> DerefMut for ConnectionCommon<T> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.common_state
-    }
-}
-
-/// Connection state common to both client and server connections.
-pub struct CommonState {
-    pub(crate) negotiated_version: Option<ProtocolVersion>,
-    pub(crate) side: Side,
-    pub(crate) record_layer: record_layer::RecordLayer,
-    pub(crate) suite: Option<SupportedCipherSuite>,
-    pub(crate) alpn_protocol: Option<Vec<u8>>,
-    aligned_handshake: bool,
-    pub(crate) may_send_application_data: bool,
-    pub(crate) may_receive_application_data: bool,
-    pub(crate) early_traffic: bool,
-    sent_fatal_alert: bool,
-    /// If the peer has signaled end of stream.
-    has_received_close_notify: bool,
-    has_seen_eof: bool,
-    received_middlebox_ccs: u8,
-    pub(crate) peer_certificates: Option<Vec<key::Certificate>>,
-    message_fragmenter: MessageFragmenter,
-    received_plaintext: ChunkVecBuffer,
-    sendable_plaintext: ChunkVecBuffer,
-    pub(crate) sendable_tls: ChunkVecBuffer,
-    #[allow(dead_code)] // only read for QUIC
-    /// Protocol whose key schedule should be used. Unused for TLS < 1.3.
-    pub(crate) protocol: Protocol,
-    #[cfg(feature = "quic")]
-    pub(crate) quic: Quic,
-}
-
-impl CommonState {
-    pub(crate) fn new(max_fragment_size: Option<usize>, side: Side) -> Result<Self, Error> {
-        Ok(Self {
-            negotiated_version: None,
-            side,
-            record_layer: record_layer::RecordLayer::new(),
-            suite: None,
-            alpn_protocol: None,
-            aligned_handshake: true,
-            may_send_application_data: false,
-            may_receive_application_data: false,
-            early_traffic: false,
-            sent_fatal_alert: false,
-            has_received_close_notify: false,
-            has_seen_eof: false,
-            received_middlebox_ccs: 0,
-            peer_certificates: None,
-            message_fragmenter: MessageFragmenter::new(max_fragment_size)
-                .map_err(|_| Error::BadMaxFragmentSize)?,
-            received_plaintext: ChunkVecBuffer::new(Some(0)),
-            sendable_plaintext: ChunkVecBuffer::new(Some(DEFAULT_BUFFER_LIMIT)),
-            sendable_tls: ChunkVecBuffer::new(Some(DEFAULT_BUFFER_LIMIT)),
-
-            protocol: Protocol::Tcp,
-            #[cfg(feature = "quic")]
-            quic: Quic::new(),
-        })
-    }
-
-    /// Returns true if the caller should call [`CommonState::write_tls`] as soon
-    /// as possible.
-    pub fn wants_write(&self) -> bool {
-        !self.sendable_tls.is_empty()
-    }
-
-    /// Returns true if the connection is currently performing the TLS handshake.
-    ///
-    /// During this time plaintext written to the connection is buffered in memory. After
-    /// [`Connection::process_new_packets`] has been called, this might start to return `false`
-    /// while the final handshake packets still need to be extracted from the connection's buffers.
-    pub fn is_handshaking(&self) -> bool {
-        !(self.may_send_application_data && self.may_receive_application_data)
-    }
-
-    /// Retrieves the certificate chain used by the peer to authenticate.
-    ///
-    /// The order of the certificate chain is as it appears in the TLS
-    /// protocol: the first certificate relates to the peer, the
-    /// second certifies the first, the third certifies the second, and
-    /// so on.
-    ///
-    /// This is made available for both full and resumed handshakes.
-    ///
-    /// For clients, this is the certificate chain of the server.
-    ///
-    /// For servers, this is the certificate chain of the client,
-    /// if client authentication was completed.
-    ///
-    /// The return value is None until this value is available.
-    pub fn peer_certificates(&self) -> Option<&[key::Certificate]> {
-        self.peer_certificates.as_deref()
-    }
-
-    /// Retrieves the protocol agreed with the peer via ALPN.
-    ///
-    /// A return value of `None` after handshake completion
-    /// means no protocol was agreed (because no protocols
-    /// were offered or accepted by the peer).
-    pub fn alpn_protocol(&self) -> Option<&[u8]> {
-        self.get_alpn_protocol()
-    }
-
-    /// Retrieves the ciphersuite agreed with the peer.
-    ///
-    /// This returns None until the ciphersuite is agreed.
-    pub fn negotiated_cipher_suite(&self) -> Option<SupportedCipherSuite> {
-        self.suite
-    }
-
-    /// Retrieves the protocol version agreed with the peer.
-    ///
-    /// This returns `None` until the version is agreed.
-    pub fn protocol_version(&self) -> Option<ProtocolVersion> {
-        self.negotiated_version
-    }
-
-    pub(crate) fn is_tls13(&self) -> bool {
-        matches!(self.negotiated_version, Some(ProtocolVersion::TLSv1_3))
-    }
-
-    fn process_main_protocol<Data>(
-        &mut self,
-        msg: Message,
-        mut state: Box<dyn State<Data>>,
-        data: &mut Data,
-    ) -> Result<Box<dyn State<Data>>, Error> {
-        // For TLS1.2, outside of the handshake, send rejection alerts for
-        // renegotiation requests.  These can occur any time.
-        if self.may_receive_application_data && !self.is_tls13() {
-            let reject_ty = match self.side {
-                Side::Client => HandshakeType::HelloRequest,
-                Side::Server => HandshakeType::ClientHello,
-            };
-            if msg.is_handshake_type(reject_ty) {
-                self.send_warning_alert(AlertDescription::NoRenegotiation);
-                return Ok(state);
-            }
-        }
-
-        let mut cx = Context { common: self, data };
-        match state.handle(&mut cx, msg) {
-            Ok(next) => {
-                state = next;
-                Ok(state)
-            }
-            Err(e @ Error::InappropriateMessage { .. })
-            | Err(e @ Error::InappropriateHandshakeMessage { .. }) => {
-                self.send_fatal_alert(AlertDescription::UnexpectedMessage);
-                Err(e)
-            }
-            Err(e) => Err(e),
-        }
-    }
-
-    /// Send plaintext application data, fragmenting and
-    /// encrypting it as it goes out.
-    ///
-    /// If internal buffers are too small, this function will not accept
-    /// all the data.
-    pub(crate) fn send_some_plaintext(&mut self, data: &[u8]) -> usize {
-        self.send_plain(data, Limit::Yes)
-    }
-
-    pub(crate) fn send_early_plaintext(&mut self, data: &[u8]) -> usize {
-        debug_assert!(self.early_traffic);
-        debug_assert!(self.record_layer.is_encrypting());
-
-        if data.is_empty() {
-            // Don't send empty fragments.
-            return 0;
-        }
-
-        self.send_appdata_encrypt(data, Limit::Yes)
-    }
-
-    // Changing the keys must not span any fragmented handshake
-    // messages.  Otherwise the defragmented messages will have
-    // been protected with two different record layer protections,
-    // which is illegal.  Not mentioned in RFC.
-    pub(crate) fn check_aligned_handshake(&mut self) -> Result<(), Error> {
-        if !self.aligned_handshake {
-            self.send_fatal_alert(AlertDescription::UnexpectedMessage);
-            Err(Error::PeerMisbehavedError(
-                "key epoch or handshake flight with pending fragment".to_string(),
-            ))
-        } else {
-            Ok(())
-        }
-    }
-
-    pub(crate) fn illegal_param(&mut self, why: &str) -> Error {
-        self.send_fatal_alert(AlertDescription::IllegalParameter);
-        Error::PeerMisbehavedError(why.to_string())
-    }
-
-    pub(crate) fn decrypt_incoming(
-        &mut self,
-        encr: OpaqueMessage,
-    ) -> Result<Option<PlainMessage>, Error> {
-        if self
-            .record_layer
-            .wants_close_before_decrypt()
-        {
-            self.send_close_notify();
-        }
-
-        let encrypted_len = encr.payload.0.len();
-        let plain = self.record_layer.decrypt_incoming(encr);
-
-        match plain {
-            Err(Error::PeerSentOversizedRecord) => {
-                self.send_fatal_alert(AlertDescription::RecordOverflow);
-                Err(Error::PeerSentOversizedRecord)
-            }
-            Err(Error::DecryptError)
-                if self
-                    .record_layer
-                    .doing_trial_decryption(encrypted_len) =>
-            {
-                trace!("Dropping undecryptable message after aborted early_data");
-                Ok(None)
-            }
-            Err(Error::DecryptError) => {
-                self.send_fatal_alert(AlertDescription::BadRecordMac);
-                Err(Error::DecryptError)
-            }
-            Err(e) => Err(e),
-            Ok(plain) => Ok(Some(plain)),
-        }
-    }
-
-    /// Fragment `m`, encrypt the fragments, and then queue
-    /// the encrypted fragments for sending.
-    pub(crate) fn send_msg_encrypt(&mut self, m: PlainMessage) {
-        let mut plain_messages = VecDeque::new();
-        self.message_fragmenter
-            .fragment(m, &mut plain_messages);
-
-        for m in plain_messages {
-            self.send_single_fragment(m.borrow());
-        }
-    }
-
-    /// Like send_msg_encrypt, but operate on an appdata directly.
-    fn send_appdata_encrypt(&mut self, payload: &[u8], limit: Limit) -> usize {
-        // Here, the limit on sendable_tls applies to encrypted data,
-        // but we're respecting it for plaintext data -- so we'll
-        // be out by whatever the cipher+record overhead is.  That's a
-        // constant and predictable amount, so it's not a terrible issue.
-        let len = match limit {
-            Limit::Yes => self
-                .sendable_tls
-                .apply_limit(payload.len()),
-            Limit::No => payload.len(),
-        };
-
-        let mut plain_messages = VecDeque::new();
-        self.message_fragmenter.fragment_borrow(
-            ContentType::ApplicationData,
-            ProtocolVersion::TLSv1_2,
-            &payload[..len],
-            &mut plain_messages,
-        );
-
-        for m in plain_messages {
-            self.send_single_fragment(m);
-        }
-
-        len
-    }
-
-    fn send_single_fragment(&mut self, m: BorrowedPlainMessage) {
-        // Close connection once we start to run out of
-        // sequence space.
-        if self
-            .record_layer
-            .wants_close_before_encrypt()
-        {
-            self.send_close_notify();
-        }
-
-        // Refuse to wrap counter at all costs.  This
-        // is basically untestable unfortunately.
-        if self.record_layer.encrypt_exhausted() {
-            return;
-        }
-
-        let em = self.record_layer.encrypt_outgoing(m);
-        self.queue_tls_message(em);
     }
 
     /// Writes TLS messages to `wr`.
@@ -1083,320 +733,462 @@ impl CommonState {
     pub fn write_tls(&mut self, wr: &mut dyn io::Write) -> Result<usize, io::Error> {
         self.sendable_tls.write_to(wr)
     }
-
-    /// Encrypt and send some plaintext `data`.  `limit` controls
-    /// whether the per-connection buffer limits apply.
-    ///
-    /// Returns the number of bytes written from `data`: this might
-    /// be less than `data.len()` if buffer limits were exceeded.
-    fn send_plain(&mut self, data: &[u8], limit: Limit) -> usize {
-        if !self.may_send_application_data {
-            // If we haven't completed handshaking, buffer
-            // plaintext to send once we do.
-            let len = match limit {
-                Limit::Yes => self
-                    .sendable_plaintext
-                    .append_limited_copy(data),
-                Limit::No => self
-                    .sendable_plaintext
-                    .append(data.to_vec()),
-            };
-            return len;
-        }
-
-        debug_assert!(self.record_layer.is_encrypting());
-
-        if data.is_empty() {
-            // Don't send empty fragments.
-            return 0;
-        }
-
-        self.send_appdata_encrypt(data, limit)
-    }
-
-    pub(crate) fn start_outgoing_traffic(&mut self) {
-        self.may_send_application_data = true;
-        self.flush_plaintext();
-    }
-
-    pub(crate) fn start_traffic(&mut self) {
-        self.may_receive_application_data = true;
-        self.start_outgoing_traffic();
-    }
-
-    /// Sets a limit on the internal buffers used to buffer
-    /// unsent plaintext (prior to completing the TLS handshake)
-    /// and unsent TLS records.  This limit acts only on application
-    /// data written through [`Connection::writer`].
-    ///
-    /// By default the limit is 64KB.  The limit can be set
-    /// at any time, even if the current buffer use is higher.
-    ///
-    /// [`None`] means no limit applies, and will mean that written
-    /// data is buffered without bound -- it is up to the application
-    /// to appropriately schedule its plaintext and TLS writes to bound
-    /// memory usage.
-    ///
-    /// For illustration: `Some(1)` means a limit of one byte applies:
-    /// [`Connection::writer`] will accept only one byte, encrypt it and
-    /// add a TLS header.  Once this is sent via [`CommonState::write_tls`],
-    /// another byte may be sent.
-    ///
-    /// # Internal write-direction buffering
-    /// rustls has two buffers whose size are bounded by this setting:
-    ///
-    /// ## Buffering of unsent plaintext data prior to handshake completion
-    ///
-    /// Calls to [`Connection::writer`] before or during the handshake
-    /// are buffered (up to the limit specified here).  Once the
-    /// handshake completes this data is encrypted and the resulting
-    /// TLS records are added to the outgoing buffer.
-    ///
-    /// ## Buffering of outgoing TLS records
-    ///
-    /// This buffer is used to store TLS records that rustls needs to
-    /// send to the peer.  It is used in these two circumstances:
-    ///
-    /// - by [`Connection::process_new_packets`] when a handshake or alert
-    ///   TLS record needs to be sent.
-    /// - by [`Connection::writer`] post-handshake: the plaintext is
-    ///   encrypted and the resulting TLS record is buffered.
-    ///
-    /// This buffer is emptied by [`CommonState::write_tls`].
-    pub fn set_buffer_limit(&mut self, limit: Option<usize>) {
-        self.sendable_plaintext.set_limit(limit);
-        self.sendable_tls.set_limit(limit);
-    }
-
-    /// Send any buffered plaintext.  Plaintext is buffered if
-    /// written during handshake.
-    fn flush_plaintext(&mut self) {
-        if !self.may_send_application_data {
-            return;
-        }
-
-        while let Some(buf) = self.sendable_plaintext.pop() {
-            self.send_plain(&buf, Limit::No);
-        }
-    }
-
-    // Put m into sendable_tls for writing.
-    fn queue_tls_message(&mut self, m: OpaqueMessage) {
-        self.sendable_tls.append(m.encode());
-    }
-
-    /// Send a raw TLS message, fragmenting it if needed.
-    pub(crate) fn send_msg(&mut self, m: Message, must_encrypt: bool) {
-        #[cfg(feature = "quic")]
-        {
-            if let Protocol::Quic = self.protocol {
-                if let MessagePayload::Alert(alert) = m.payload {
-                    self.quic.alert = Some(alert.description);
-                } else {
-                    debug_assert!(
-                        matches!(m.payload, MessagePayload::Handshake(_)),
-                        "QUIC uses TLS for the cryptographic handshake only"
-                    );
-                    let mut bytes = Vec::new();
-                    m.payload.encode(&mut bytes);
-                    self.quic
-                        .hs_queue
-                        .push_back((must_encrypt, bytes));
-                }
-                return;
-            }
-        }
-        if !must_encrypt {
-            let mut to_send = VecDeque::new();
-            self.message_fragmenter
-                .fragment(m.into(), &mut to_send);
-            for mm in to_send {
-                self.queue_tls_message(mm.into_unencrypted_opaque());
-            }
-        } else {
-            self.send_msg_encrypt(m.into());
-        }
-    }
-
-    pub(crate) fn take_received_plaintext(&mut self, bytes: Payload) {
-        self.received_plaintext.append(bytes.0);
-    }
-
-    #[cfg(feature = "tls12")]
-    pub(crate) fn start_encryption_tls12(&mut self, secrets: &ConnectionSecrets, side: Side) {
-        let (dec, enc) = secrets.make_cipher_pair(side);
-        self.record_layer
-            .prepare_message_encrypter(enc);
-        self.record_layer
-            .prepare_message_decrypter(dec);
-    }
-
-    #[cfg(feature = "quic")]
-    pub(crate) fn missing_extension(&mut self, why: &str) -> Error {
-        self.send_fatal_alert(AlertDescription::MissingExtension);
-        Error::PeerMisbehavedError(why.to_string())
-    }
-
-    fn send_warning_alert(&mut self, desc: AlertDescription) {
-        warn!("Sending warning alert {:?}", desc);
-        self.send_warning_alert_no_log(desc);
-    }
-
-    fn process_alert(&mut self, alert: &AlertMessagePayload) -> Result<(), Error> {
-        // Reject unknown AlertLevels.
-        if let AlertLevel::Unknown(_) = alert.level {
-            self.send_fatal_alert(AlertDescription::IllegalParameter);
-        }
-
-        // If we get a CloseNotify, make a note to declare EOF to our
-        // caller.
-        if alert.description == AlertDescription::CloseNotify {
-            self.has_received_close_notify = true;
-            return Ok(());
-        }
-
-        // Warnings are nonfatal for TLS1.2, but outlawed in TLS1.3
-        // (except, for no good reason, user_cancelled).
-        if alert.level == AlertLevel::Warning {
-            if self.is_tls13() && alert.description != AlertDescription::UserCanceled {
-                self.send_fatal_alert(AlertDescription::DecodeError);
-            } else {
-                warn!("TLS alert warning received: {:#?}", alert);
-                return Ok(());
-            }
-        }
-
-        error!("TLS alert received: {:#?}", alert);
-        Err(Error::AlertReceived(alert.description))
-    }
-
-    pub(crate) fn send_fatal_alert(&mut self, desc: AlertDescription) {
-        warn!("Sending fatal alert {:?}", desc);
-        debug_assert!(!self.sent_fatal_alert);
-        let m = Message::build_alert(AlertLevel::Fatal, desc);
-        self.send_msg(m, self.record_layer.is_encrypting());
-        self.sent_fatal_alert = true;
-    }
-
-    /// Queues a close_notify warning alert to be sent in the next
-    /// [`CommonState::write_tls`] call.  This informs the peer that the
-    /// connection is being closed.
-    pub fn send_close_notify(&mut self) {
-        debug!("Sending warning alert {:?}", AlertDescription::CloseNotify);
-        self.send_warning_alert_no_log(AlertDescription::CloseNotify);
-    }
-
-    fn send_warning_alert_no_log(&mut self, desc: AlertDescription) {
-        let m = Message::build_alert(AlertLevel::Warning, desc);
-        self.send_msg(m, self.record_layer.is_encrypting());
-    }
-
-    pub(crate) fn set_max_fragment_size(&mut self, new: Option<usize>) -> Result<(), Error> {
-        self.message_fragmenter
-            .set_max_fragment_size(new)
-    }
-
-    pub(crate) fn get_alpn_protocol(&self) -> Option<&[u8]> {
-        self.alpn_protocol
-            .as_ref()
-            .map(AsRef::as_ref)
-    }
-
-    /// Returns true if the caller should call [`Connection::read_tls`] as soon
-    /// as possible.
-    ///
-    /// If there is pending plaintext data to read with [`Connection::reader`],
-    /// this returns false.  If your application respects this mechanism,
-    /// only one full TLS message will be buffered by rustls.
-    pub fn wants_read(&self) -> bool {
-        // We want to read more data all the time, except when we have unprocessed plaintext.
-        // This provides back-pressure to the TCP buffers. We also don't want to read more after
-        // the peer has sent us a close notification.
-        //
-        // In the handshake case we don't have readable plaintext before the handshake has
-        // completed, but also don't want to read if we still have sendable tls.
-        self.received_plaintext.is_empty()
-            && !self.has_received_close_notify
-            && (self.may_send_application_data || self.sendable_tls.is_empty())
-    }
-
-    fn current_io_state(&self) -> IoState {
-        IoState {
-            tls_bytes_to_write: self.sendable_tls.len(),
-            plaintext_bytes_to_read: self.received_plaintext.len(),
-            peer_has_closed: self.has_received_close_notify,
-        }
-    }
-
-    pub(crate) fn is_quic(&self) -> bool {
-        #[cfg(feature = "quic")]
-        {
-            self.protocol == Protocol::Quic
-        }
-        #[cfg(not(feature = "quic"))]
-        false
-    }
 }
 
-pub(crate) trait State<Data>: Send + Sync {
-    fn handle(
-        self: Box<Self>,
-        cx: &mut Context<'_, Data>,
-        message: Message,
-    ) -> Result<Box<dyn State<Data>>, Error>;
-
-    fn export_keying_material(
-        &self,
-        _output: &mut [u8],
-        _label: &[u8],
-        _context: Option<&[u8]>,
-    ) -> Result<(), Error> {
-        Err(Error::HandshakeNotComplete)
-    }
-
-    fn perhaps_write_key_update(&mut self, _cx: &mut CommonState) {}
-}
-
-pub(crate) struct Context<'a, Data> {
-    pub(crate) common: &'a mut CommonState,
-    pub(crate) data: &'a mut Data,
-}
-
-#[cfg(feature = "quic")]
-pub(crate) struct Quic {
-    /// QUIC transport parameters received from the peer during the handshake
-    pub(crate) params: Option<Vec<u8>>,
-    pub(crate) alert: Option<AlertDescription>,
-    pub(crate) hs_queue: VecDeque<(bool, Vec<u8>)>,
-    pub(crate) early_secret: Option<ring::hkdf::Prk>,
-    pub(crate) hs_secrets: Option<quic::Secrets>,
-    pub(crate) traffic_secrets: Option<quic::Secrets>,
-    /// Whether keys derived from traffic_secrets have been passed to the QUIC implementation
-    pub(crate) returned_traffic_keys: bool,
-}
-
-#[cfg(feature = "quic")]
-impl Quic {
-    fn new() -> Self {
+impl<'a, Data> From<&'a mut ConnectionCommon<Data>> for Context<'a, Data> {
+    fn from(conn: &'a mut ConnectionCommon<Data>) -> Self {
         Self {
-            params: None,
-            alert: None,
-            hs_queue: VecDeque::new(),
-            early_secret: None,
-            hs_secrets: None,
-            traffic_secrets: None,
-            returned_traffic_keys: false,
+            common: &mut conn.core.common_state,
+            data: &mut conn.core.data,
+            sendable_plaintext: Some(&mut conn.sendable_plaintext),
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Side {
-    Client,
-    Server,
+impl<T> Deref for ConnectionCommon<T> {
+    type Target = CommonState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.core.common_state
+    }
+}
+
+impl<T> DerefMut for ConnectionCommon<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.core.common_state
+    }
+}
+
+impl<Data> From<ConnectionCore<Data>> for ConnectionCommon<Data> {
+    fn from(core: ConnectionCore<Data>) -> Self {
+        Self {
+            core,
+            deframer_buffer: DeframerVecBuffer::default(),
+            sendable_plaintext: ChunkVecBuffer::new(Some(DEFAULT_BUFFER_LIMIT)),
+        }
+    }
+}
+
+/// Interface shared by unbuffered client and server connections.
+pub struct UnbufferedConnectionCommon<Data> {
+    pub(crate) core: ConnectionCore<Data>,
+    wants_write: bool,
+}
+
+impl<Data> From<ConnectionCore<Data>> for UnbufferedConnectionCommon<Data> {
+    fn from(core: ConnectionCore<Data>) -> Self {
+        Self {
+            core,
+            wants_write: false,
+        }
+    }
+}
+
+impl<T> Deref for UnbufferedConnectionCommon<T> {
+    type Target = CommonState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.core.common_state
+    }
+}
+
+pub(crate) struct ConnectionCore<Data> {
+    pub(crate) state: Result<Box<dyn State<Data>>, Error>,
+    pub(crate) data: Data,
+    pub(crate) common_state: CommonState,
+    pub(crate) hs_deframer: HandshakeDeframer,
+
+    /// We limit consecutive empty fragments to avoid a route for the peer to send
+    /// us significant but fruitless traffic.
+    seen_consecutive_empty_fragments: u8,
+}
+
+impl<Data> ConnectionCore<Data> {
+    pub(crate) fn new(state: Box<dyn State<Data>>, data: Data, common_state: CommonState) -> Self {
+        Self {
+            state: Ok(state),
+            data,
+            common_state,
+            hs_deframer: HandshakeDeframer::default(),
+            seen_consecutive_empty_fragments: 0,
+        }
+    }
+
+    pub(crate) fn process_new_packets(
+        &mut self,
+        deframer_buffer: &mut DeframerVecBuffer,
+        sendable_plaintext: &mut ChunkVecBuffer,
+    ) -> Result<IoState, Error> {
+        let mut state = match mem::replace(&mut self.state, Err(Error::HandshakeNotComplete)) {
+            Ok(state) => state,
+            Err(e) => {
+                self.state = Err(e.clone());
+                return Err(e);
+            }
+        };
+
+        let mut buffer_progress = self.hs_deframer.progress();
+
+        loop {
+            let res = self.deframe(
+                Some(&*state),
+                deframer_buffer.filled_mut(),
+                &mut buffer_progress,
+            );
+
+            let opt_msg = match res {
+                Ok(opt_msg) => opt_msg,
+                Err(e) => {
+                    self.state = Err(e.clone());
+                    deframer_buffer.discard(buffer_progress.take_discard());
+                    return Err(e);
+                }
+            };
+
+            let Some(msg) = opt_msg else {
+                break;
+            };
+
+            match self.process_msg(msg, state, Some(sendable_plaintext)) {
+                Ok(new) => state = new,
+                Err(e) => {
+                    self.state = Err(e.clone());
+                    deframer_buffer.discard(buffer_progress.take_discard());
+                    return Err(e);
+                }
+            }
+
+            if self
+                .common_state
+                .has_received_close_notify
+            {
+                // "Any data received after a closure alert has been received MUST be ignored."
+                // -- <https://datatracker.ietf.org/doc/html/rfc8446#section-6.1>
+                // This is data that has already been accepted in `read_tls`.
+                buffer_progress.add_discard(deframer_buffer.filled().len());
+                break;
+            }
+
+            deframer_buffer.discard(buffer_progress.take_discard());
+        }
+
+        deframer_buffer.discard(buffer_progress.take_discard());
+        self.state = Ok(state);
+        Ok(self.common_state.current_io_state())
+    }
+
+    /// Pull a message out of the deframer and send any messages that need to be sent as a result.
+    fn deframe<'b>(
+        &mut self,
+        state: Option<&dyn State<Data>>,
+        buffer: &'b mut [u8],
+        buffer_progress: &mut BufferProgress,
+    ) -> Result<Option<InboundPlainMessage<'b>>, Error> {
+        // before processing any more of `buffer`, return any extant messages from `hs_deframer`
+        if self.hs_deframer.has_message_ready() {
+            Ok(self.take_handshake_message(buffer, buffer_progress))
+        } else {
+            self.process_more_input(state, buffer, buffer_progress)
+        }
+    }
+
+    fn take_handshake_message<'b>(
+        &mut self,
+        buffer: &'b mut [u8],
+        buffer_progress: &mut BufferProgress,
+    ) -> Option<InboundPlainMessage<'b>> {
+        self.hs_deframer
+            .iter(buffer)
+            .next()
+            .map(|(message, discard)| {
+                buffer_progress.add_discard(discard);
+                message
+            })
+    }
+
+    fn process_more_input<'b>(
+        &mut self,
+        state: Option<&dyn State<Data>>,
+        buffer: &'b mut [u8],
+        buffer_progress: &mut BufferProgress,
+    ) -> Result<Option<InboundPlainMessage<'b>>, Error> {
+        let version_is_tls13 = matches!(
+            self.common_state.negotiated_version,
+            Some(ProtocolVersion::TLSv1_3)
+        );
+
+        let locator = Locator::new(buffer);
+
+        loop {
+            let mut iter = DeframerIter::new(&mut buffer[buffer_progress.processed()..]);
+
+            let (message, processed) = loop {
+                let message = match iter.next().transpose() {
+                    Ok(Some(message)) => message,
+                    Ok(None) => return Ok(None),
+                    Err(err) => return Err(self.handle_deframe_error(err, state)),
+                };
+
+                let allowed_plaintext = match message.typ {
+                    // CCS messages are always plaintext.
+                    ContentType::ChangeCipherSpec => true,
+                    // Alerts are allowed to be plaintext if-and-only-if:
+                    // * The negotiated protocol version is TLS 1.3. - In TLS 1.2 it is unambiguous when
+                    //   keying changes based on the CCS message. Only TLS 1.3 requires these heuristics.
+                    // * We have not yet decrypted any messages from the peer - if we have we don't
+                    //   expect any plaintext.
+                    // * The payload size is indicative of a plaintext alert message.
+                    ContentType::Alert
+                        if version_is_tls13
+                            && !self
+                                .common_state
+                                .record_layer
+                                .has_decrypted()
+                            && message.payload.len() <= 2 =>
+                    {
+                        true
+                    }
+                    // In other circumstances, we expect all messages to be encrypted.
+                    _ => false,
+                };
+
+                if allowed_plaintext && !self.hs_deframer.is_active() {
+                    break (message.into_plain_message(), iter.bytes_consumed());
+                }
+
+                let message = match self
+                    .common_state
+                    .record_layer
+                    .decrypt_incoming(message)
+                {
+                    // failed decryption during trial decryption is not allowed to be
+                    // interleaved with partial handshake data.
+                    Ok(None) if !self.hs_deframer.is_aligned() => {
+                        return Err(
+                            PeerMisbehaved::RejectedEarlyDataInterleavedWithHandshakeMessage.into(),
+                        )
+                    }
+
+                    // failed decryption during trial decryption.
+                    Ok(None) => continue,
+
+                    Ok(Some(message)) => message,
+
+                    Err(err) => return Err(self.handle_deframe_error(err, state)),
+                };
+
+                let Decrypted {
+                    want_close_before_decrypt,
+                    plaintext,
+                } = message;
+
+                if want_close_before_decrypt {
+                    self.common_state.send_close_notify();
+                }
+
+                break (plaintext, iter.bytes_consumed());
+            };
+
+            if !self.hs_deframer.is_aligned() && message.typ != ContentType::Handshake {
+                // "Handshake messages MUST NOT be interleaved with other record
+                // types.  That is, if a handshake message is split over two or more
+                // records, there MUST NOT be any other records between them."
+                // https://www.rfc-editor.org/rfc/rfc8446#section-5.1
+                return Err(PeerMisbehaved::MessageInterleavedWithHandshakeMessage.into());
+            }
+
+            match message.payload.len() {
+                0 => {
+                    if self.seen_consecutive_empty_fragments
+                        == ALLOWED_CONSECUTIVE_EMPTY_FRAGMENTS_MAX
+                    {
+                        return Err(PeerMisbehaved::TooManyEmptyFragments.into());
+                    }
+                    self.seen_consecutive_empty_fragments += 1;
+                }
+                _ => {
+                    self.seen_consecutive_empty_fragments = 0;
+                }
+            };
+
+            buffer_progress.add_processed(processed);
+
+            // do an end-run around the borrow checker, converting `message` (containing
+            // a borrowed slice) to an unborrowed one (containing a `Range` into the
+            // same buffer).  the reborrow happens inside the branch that returns the
+            // message.
+            //
+            // is fixed by -Zpolonius
+            // https://github.com/rust-lang/rfcs/blob/master/text/2094-nll.md#problem-case-3-conditional-control-flow-across-functions
+            let unborrowed = InboundUnborrowedMessage::unborrow(&locator, message);
+
+            if unborrowed.typ != ContentType::Handshake {
+                let message = unborrowed.reborrow(&Delocator::new(buffer));
+                buffer_progress.add_discard(processed);
+                return Ok(Some(message));
+            }
+
+            let message = unborrowed.reborrow(&Delocator::new(buffer));
+            self.hs_deframer
+                .input_message(message, &locator, buffer_progress.processed());
+            self.hs_deframer.coalesce(buffer)?;
+
+            self.common_state.aligned_handshake = self.hs_deframer.is_aligned();
+
+            if self.hs_deframer.has_message_ready() {
+                // trial decryption finishes with the first handshake message after it started.
+                self.common_state
+                    .record_layer
+                    .finish_trial_decryption();
+
+                return Ok(self.take_handshake_message(buffer, buffer_progress));
+            }
+        }
+    }
+
+    fn handle_deframe_error(&mut self, error: Error, state: Option<&dyn State<Data>>) -> Error {
+        match error {
+            error @ Error::InvalidMessage(_) => {
+                if self.common_state.is_quic() {
+                    self.common_state.quic.alert = Some(AlertDescription::DecodeError);
+                    error
+                } else {
+                    self.common_state
+                        .send_fatal_alert(AlertDescription::DecodeError, error)
+                }
+            }
+            Error::PeerSentOversizedRecord => self
+                .common_state
+                .send_fatal_alert(AlertDescription::RecordOverflow, error),
+            Error::DecryptError => {
+                if let Some(state) = state {
+                    state.handle_decrypt_error();
+                }
+                self.common_state
+                    .send_fatal_alert(AlertDescription::BadRecordMac, error)
+            }
+
+            error => error,
+        }
+    }
+
+    fn process_msg(
+        &mut self,
+        msg: InboundPlainMessage<'_>,
+        state: Box<dyn State<Data>>,
+        sendable_plaintext: Option<&mut ChunkVecBuffer>,
+    ) -> Result<Box<dyn State<Data>>, Error> {
+        // Drop CCS messages during handshake in TLS1.3
+        if msg.typ == ContentType::ChangeCipherSpec
+            && !self
+                .common_state
+                .may_receive_application_data
+            && self.common_state.is_tls13()
+        {
+            if !msg.is_valid_ccs() {
+                // "An implementation which receives any other change_cipher_spec value or
+                //  which receives a protected change_cipher_spec record MUST abort the
+                //  handshake with an "unexpected_message" alert."
+                return Err(self.common_state.send_fatal_alert(
+                    AlertDescription::UnexpectedMessage,
+                    PeerMisbehaved::IllegalMiddleboxChangeCipherSpec,
+                ));
+            }
+
+            self.common_state
+                .received_tls13_change_cipher_spec()?;
+            trace!("Dropping CCS");
+            return Ok(state);
+        }
+
+        // Now we can fully parse the message payload.
+        let msg = match Message::try_from(msg) {
+            Ok(msg) => msg,
+            Err(err) => {
+                return Err(self
+                    .common_state
+                    .send_fatal_alert(AlertDescription::DecodeError, err));
+            }
+        };
+
+        // For alerts, we have separate logic.
+        if let MessagePayload::Alert(alert) = &msg.payload {
+            self.common_state.process_alert(alert)?;
+            return Ok(state);
+        }
+
+        self.common_state
+            .process_main_protocol(msg, state, &mut self.data, sendable_plaintext)
+    }
+
+    pub(crate) fn export_keying_material<T: AsMut<[u8]>>(
+        &self,
+        mut output: T,
+        label: &[u8],
+        context: Option<&[u8]>,
+    ) -> Result<T, Error> {
+        if output.as_mut().is_empty() {
+            return Err(Error::General(
+                "export_keying_material with zero-length output".into(),
+            ));
+        }
+
+        match self.state.as_ref() {
+            Ok(st) => st
+                .export_keying_material(output.as_mut(), label, context)
+                .map(|_| output),
+            Err(e) => Err(e.clone()),
+        }
+    }
+
+    /// Trigger a `refresh_traffic_keys` if required by `CommonState`.
+    fn maybe_refresh_traffic_keys(&mut self) {
+        if mem::take(
+            &mut self
+                .common_state
+                .refresh_traffic_keys_pending,
+        ) {
+            let _ = self.refresh_traffic_keys();
+        }
+    }
+
+    fn refresh_traffic_keys(&mut self) -> Result<(), Error> {
+        match &mut self.state {
+            Ok(st) => st.send_key_update_request(&mut self.common_state),
+            Err(e) => Err(e.clone()),
+        }
+    }
 }
 
 /// Data specific to the peer's side (client or server).
-pub trait SideData {}
+pub trait SideData: Debug {}
 
-const DEFAULT_BUFFER_LIMIT: usize = 64 * 1024;
+/// An InboundPlainMessage which does not borrow its payload, but
+/// references a range that can later be borrowed.
+struct InboundUnborrowedMessage {
+    typ: ContentType,
+    version: ProtocolVersion,
+    bounds: Range<usize>,
+}
+
+impl InboundUnborrowedMessage {
+    fn unborrow(locator: &Locator, msg: InboundPlainMessage<'_>) -> Self {
+        Self {
+            typ: msg.typ,
+            version: msg.version,
+            bounds: locator.locate(msg.payload),
+        }
+    }
+
+    fn reborrow<'b>(self, delocator: &Delocator<'b>) -> InboundPlainMessage<'b> {
+        InboundPlainMessage {
+            typ: self.typ,
+            version: self.version,
+            payload: delocator.slice_from_range(&self.bounds),
+        }
+    }
+}
+
+/// cf. BoringSSL's `kMaxEmptyRecords`
+/// <https://github.com/google/boringssl/blob/dec5989b793c56ad4dd32173bd2d8595ca78b398/ssl/tls_record.cc#L124-L128>
+const ALLOWED_CONSECUTIVE_EMPTY_FRAGMENTS_MAX: u8 = 32;

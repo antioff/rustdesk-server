@@ -3,8 +3,8 @@ mod test_utils;
 #[cfg(feature = "compress")]
 mod d {
     use flexi_logger::{
-        Cleanup, Criterion, DeferredNow, Duplicate, FileSpec, LogSpecification, Logger, Naming,
-        Record, WriteMode, TS_DASHES_BLANK_COLONS_DOT_BLANK,
+        Cleanup, Criterion, DeferredNow, Duplicate, FileSpec, LogSpecification, LogfileSelector,
+        Logger, Naming, Record, WriteMode, TS_DASHES_BLANK_COLONS_DOT_BLANK,
     };
     use glob::glob;
     use log::*;
@@ -21,10 +21,11 @@ mod d {
     // so that it is easier to verify that all log lines are written correctly
     #[test]
     fn multi_threaded() {
+        super::test_utils::wait_for_start_of_second();
         let directory = super::test_utils::dir();
         {
             let _stopwatch = super::test_utils::Stopwatch::default();
-            let mut logger = Logger::try_with_str("debug")
+            let logger = Logger::try_with_str("debug")
                 .unwrap()
                 .log_to_file(FileSpec::default().directory(&directory))
                 .write_mode(WriteMode::BufferAndFlushWith(
@@ -38,9 +39,10 @@ mod d {
                     Naming::Timestamps,
                     Cleanup::KeepLogAndCompressedFiles(NO_OF_LOG_FILES, NO_OF_GZ_FILES),
                 )
+                .cleanup_in_background_thread(false)
                 .use_utc()
                 .start()
-                .unwrap_or_else(|e| panic!("Logger initialization failed with {}", e));
+                .unwrap_or_else(|e| panic!("Logger initialization failed with {e}"));
             info!(
                 "create a huge number of log lines with a considerable number of threads, \
              verify the log"
@@ -51,7 +53,19 @@ mod d {
             thread::sleep(std::time::Duration::from_millis(500));
             logger.set_new_spec(new_spec);
 
-            wait_for_workers_to_close(worker_handles);
+            join_all_workers(worker_handles);
+
+            let log_files = logger
+                .existing_log_files(
+                    &LogfileSelector::default()
+                        .with_compressed_files()
+                        .with_r_current(),
+                )
+                .unwrap();
+            assert_eq!(log_files.len(), NO_OF_LOG_FILES + NO_OF_GZ_FILES + 1);
+            for f in log_files {
+                debug!("Existing log file: {f:?}");
+            }
         }
         verify_logs(&directory.display().to_string());
     }
@@ -86,11 +100,11 @@ mod d {
         trace!("MUST_BE_PRINTED");
     }
 
-    fn wait_for_workers_to_close(worker_handles: Vec<JoinHandle<u8>>) {
+    fn join_all_workers(worker_handles: Vec<JoinHandle<u8>>) {
         for worker_handle in worker_handles {
             worker_handle
                 .join()
-                .unwrap_or_else(|e| panic!("Joining worker thread failed: {:?}", e));
+                .unwrap_or_else(|e| panic!("Joining worker thread failed: {e:?}"));
         }
         trace!("All worker threads joined.");
     }
@@ -113,13 +127,13 @@ mod d {
     }
 
     fn verify_logs(directory: &str) {
-        // Since the cleanup deleted log files, we just can confirm that the correct number of
+        // Since the cleanup deleted log files, we can only check that the correct number of
         // log files and compressed files exist
 
         let basename = String::from(directory).add("/").add(
             &std::path::Path::new(&std::env::args().next().unwrap())
             .file_stem().unwrap(/*cannot fail*/)
-            .to_string_lossy().to_string(),
+            .to_string_lossy(),
         );
 
         let fn_pattern = String::with_capacity(180)
@@ -127,18 +141,18 @@ mod d {
             .add("_r[0-9][0-9]*.");
 
         let log_pattern = fn_pattern.clone().add("log");
-        println!("log_pattern = {}", log_pattern);
+        println!("log_pattern = {log_pattern}");
         let no_of_log_files = glob(&log_pattern)
             .unwrap()
             .map(Result::unwrap)
-            .inspect(|p| println!("found: {:?}", p))
+            .inspect(|p| println!("found: {p:?}"))
             .count();
 
         let gz_pattern = fn_pattern.add("gz");
         let no_of_gz_files = glob(&gz_pattern)
             .unwrap()
             .map(Result::unwrap)
-            .inspect(|p| println!("found: {:?}", p))
+            .inspect(|p| println!("found: {p:?}"))
             .count();
 
         assert_eq!(no_of_log_files, NO_OF_LOG_FILES);

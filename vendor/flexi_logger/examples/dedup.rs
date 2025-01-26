@@ -50,7 +50,8 @@ impl LogLineFilter for DedupWriter {
         log_line_writer: &dyn LogLineWriter,
     ) -> std::io::Result<()> {
         let mut deduper = self.deduper.lock().unwrap();
-        match deduper.dedup(record) {
+        let dedup_action = deduper.dedup(record);
+        match dedup_action {
             DedupAction::Allow => {
                 // Just log
                 log_line_writer.write(now, record)
@@ -84,7 +85,7 @@ impl LogLineFilter for DedupWriter {
                         .line(Some(line!()))
                         .module_path_static(Some("flexi_logger"))
                         .target("flexi_logger")
-                        .args(format_args!("last record was skipped {} times", skipped))
+                        .args(format_args!("last record was skipped {skipped} times"))
                         .build(),
                 )?;
                 // Log new record
@@ -104,7 +105,7 @@ struct Deduper {
 }
 
 /// Action to be performed for some record.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Eq)]
 enum DedupAction {
     /// The record should be allowed and logged normally.
     Allow,

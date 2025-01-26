@@ -9,11 +9,13 @@ pub const DEFAULT_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 /// Default size of the message pool;
 /// a higher value could further reduce allocations during log file rotation and cleanup.
 #[cfg(feature = "async")]
+#[cfg_attr(docsrs, doc(cfg(feature = "async")))]
 pub const DEFAULT_POOL_CAPA: usize = 50;
 
 /// Default capacity for the message buffers;
 /// a higher value reduces allocations when longer log lines are used.
 #[cfg(feature = "async")]
+#[cfg_attr(docsrs, doc(cfg(feature = "async")))]
 pub const DEFAULT_MESSAGE_CAPA: usize = 200;
 
 /// Describes whether the log output should be written synchronously or asynchronously,
@@ -57,6 +59,12 @@ pub enum WriteMode {
     /// This allows seeing new log lines in real time, and does not need additional threads.
     Direct,
 
+    /// Do not buffer and support `cargo test`'s capture.
+    ///
+    /// Much like `Direct`, just a bit slower, and allows
+    /// `cargo test` to capture log output and print it only for failing tests.
+    SupportCapture,
+
     /// Same as `BufferAndFlushWith` with default capacity ([`DEFAULT_BUFFER_CAPACITY`])
     /// and default interval ([`DEFAULT_FLUSH_INTERVAL`]).
     BufferAndFlush,
@@ -96,8 +104,6 @@ pub enum WriteMode {
     #[cfg_attr(docsrs, doc(cfg(feature = "async")))]
     #[cfg(feature = "async")]
     AsyncWith {
-        /// Size of the output buffer for the file.
-        bufsize: usize,
         /// Capacity of the pool for the message buffers.
         pool_capa: usize,
         /// Capacity of an individual message buffer.
@@ -115,8 +121,6 @@ pub(crate) enum EffectiveWriteMode {
     #[cfg_attr(docsrs, doc(cfg(feature = "async")))]
     #[cfg(feature = "async")]
     AsyncWith {
-        /// Size of the output buffer for the file.
-        bufsize: usize,
         /// Capacity of the pool for the message buffers.
         pool_capa: usize,
         /// Capacity of an individual message buffer.
@@ -132,7 +136,7 @@ pub(crate) enum EffectiveWriteMode {
 impl WriteMode {
     pub(crate) fn inner(&self) -> EffectiveWriteMode {
         match *self {
-            Self::Direct => EffectiveWriteMode::Direct,
+            Self::Direct | Self::SupportCapture => EffectiveWriteMode::Direct,
             Self::BufferDontFlush => {
                 EffectiveWriteMode::BufferDontFlushWith(DEFAULT_BUFFER_CAPACITY)
             }
@@ -148,19 +152,16 @@ impl WriteMode {
             }
             #[cfg(feature = "async")]
             Self::Async => EffectiveWriteMode::AsyncWith {
-                bufsize: DEFAULT_BUFFER_CAPACITY,
                 pool_capa: DEFAULT_POOL_CAPA,
                 message_capa: DEFAULT_MESSAGE_CAPA,
                 flush_interval: DEFAULT_FLUSH_INTERVAL,
             },
             #[cfg(feature = "async")]
             Self::AsyncWith {
-                bufsize,
                 pool_capa,
                 message_capa,
                 flush_interval,
             } => EffectiveWriteMode::AsyncWith {
-                bufsize,
                 pool_capa,
                 message_capa,
                 flush_interval,
@@ -169,24 +170,24 @@ impl WriteMode {
     }
     pub(crate) fn without_flushing(&self) -> WriteMode {
         match self {
-            Self::Direct | Self::BufferDontFlush | Self::BufferDontFlushWith(_) => *self,
+            Self::Direct
+            | Self::SupportCapture
+            | Self::BufferDontFlush
+            | Self::BufferDontFlushWith(_) => *self,
             Self::BufferAndFlush => Self::BufferDontFlush,
             Self::BufferAndFlushWith(bufsize, _) => Self::BufferDontFlushWith(*bufsize),
             #[cfg(feature = "async")]
             Self::Async => Self::AsyncWith {
-                bufsize: DEFAULT_BUFFER_CAPACITY,
                 pool_capa: DEFAULT_POOL_CAPA,
                 message_capa: DEFAULT_MESSAGE_CAPA,
                 flush_interval: Duration::from_secs(0),
             },
             #[cfg(feature = "async")]
             Self::AsyncWith {
-                bufsize,
                 pool_capa,
                 message_capa,
                 flush_interval: _,
             } => Self::AsyncWith {
-                bufsize: *bufsize,
                 pool_capa: *pool_capa,
                 message_capa: *message_capa,
                 flush_interval: Duration::from_secs(0),
@@ -194,33 +195,30 @@ impl WriteMode {
         }
     }
     pub(crate) fn buffersize(&self) -> Option<usize> {
-        #[allow(clippy::match_same_arms)]
         match self.inner() {
             EffectiveWriteMode::Direct => None,
             EffectiveWriteMode::BufferAndFlushWith(bufsize, _)
             | EffectiveWriteMode::BufferDontFlushWith(bufsize) => Some(bufsize),
             #[cfg(feature = "async")]
             EffectiveWriteMode::AsyncWith {
-                bufsize,
                 pool_capa: _,
                 message_capa: _,
                 flush_interval: _,
-            } => Some(bufsize),
+            } => None,
         }
     }
     pub(crate) fn get_flush_interval(&self) -> Duration {
-        #[allow(clippy::match_same_arms)]
         match self {
-            Self::Direct | Self::BufferDontFlush | Self::BufferDontFlushWith(_) => {
-                Duration::from_secs(0)
-            }
+            Self::Direct
+            | Self::SupportCapture
+            | Self::BufferDontFlush
+            | Self::BufferDontFlushWith(_) => Duration::from_secs(0),
             Self::BufferAndFlush => DEFAULT_FLUSH_INTERVAL,
             #[cfg(feature = "async")]
             Self::Async => DEFAULT_FLUSH_INTERVAL,
             Self::BufferAndFlushWith(_, flush_interval) => *flush_interval,
             #[cfg(feature = "async")]
             Self::AsyncWith {
-                bufsize: _,
                 pool_capa: _,
                 message_capa: _,
                 flush_interval,

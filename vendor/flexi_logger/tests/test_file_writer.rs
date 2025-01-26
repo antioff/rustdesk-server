@@ -3,7 +3,7 @@ mod test_utils;
 use flexi_logger::{detailed_format, opt_format, Cleanup, Criterion, FileSpec, Logger, Naming};
 use log::*;
 
-const COUNT: u8 = 6;
+const COUNT: u8 = 8;
 
 #[test]
 fn test_write_modes() {
@@ -73,6 +73,21 @@ fn work(value: u8) {
                     .discriminant("foo"),
             );
         }
+        6 => {
+            logger = logger.format(opt_format).log_to_file(
+                FileSpec::default()
+                    .directory(self::test_utils::dir())
+                    .suppress_basename(),
+            );
+        }
+        7 => {
+            logger = logger.format(opt_format).log_to_file(
+                FileSpec::default()
+                    .directory(self::test_utils::dir())
+                    .suppress_basename()
+                    .discriminant("foo"),
+            );
+        }
         COUNT..=u8::MAX => {
             unreachable!("dtrtgfg")
         }
@@ -80,7 +95,7 @@ fn work(value: u8) {
 
     let handle = logger
         .start()
-        .unwrap_or_else(|e| panic!("Logger initialization failed with {}", e));
+        .unwrap_or_else(|e| panic!("Logger initialization failed with {e}"));
 
     error!("This is an error message");
     warn!("This is a warning");
@@ -103,7 +118,7 @@ mod platform {
     #[cfg(target_family = "unix")]
     pub fn check_link(link_name: &str) {
         match std::fs::symlink_metadata(link_name) {
-            Err(e) => panic!("error with symlink: {}", e),
+            Err(e) => panic!("error with symlink: {e}"),
             Ok(metadata) => assert!(metadata.file_type().is_symlink(), "not a symlink"),
         }
     }

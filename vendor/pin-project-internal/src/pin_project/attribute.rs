@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
 use proc_macro2::TokenStream;
 use quote::quote;
 use syn::{
@@ -36,7 +38,6 @@ pub(super) fn parse_attribute(args: &TokenStream, input: TokenStream) -> Result<
     })
 }
 
-#[allow(dead_code)] // false positive that fixed in Rust 1.39
 struct Input {
     attrs: Vec<Attribute>,
     body: TokenStream,
@@ -47,7 +48,7 @@ impl Parse for Input {
         let attrs = input.call(Attribute::parse_outer)?;
 
         let ahead = input.fork();
-        let _: Visibility = ahead.parse()?;
+        let _vis: Visibility = ahead.parse()?;
         if !ahead.peek(Token![struct]) && !ahead.peek(Token![enum]) {
             // If we check this only on proc-macro-derive, it may generate unhelpful error
             // messages. So it is preferable to be able to detect it here.

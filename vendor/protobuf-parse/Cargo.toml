@@ -12,8 +12,13 @@
 [package]
 edition = "2021"
 name = "protobuf-parse"
-version = "3.1.0"
+version = "3.7.1"
 authors = ["Stepan Koltsov <stepan.koltsov@gmail.com>"]
+build = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
 description = """
 Parse `.proto` files.
 
@@ -25,12 +30,13 @@ homepage = "https://github.com/stepancheg/rust-protobuf/tree/master/protobuf-par
 readme = "README.md"
 license = "MIT"
 repository = "https://github.com/stepancheg/rust-protobuf/tree/master/protobuf-parse/"
-resolver = "2"
 
 [package.metadata.docs.rs]
 all-features = true
 
 [lib]
+name = "protobuf_parse"
+path = "src/lib.rs"
 doctest = false
 
 [[bin]]
@@ -38,20 +44,28 @@ name = "parse-and-typecheck"
 path = "src/bin/parse-and-typecheck.rs"
 test = false
 
+[[example]]
+name = "file-descriptor-out-compare"
+path = "examples/file-descriptor-out-compare.rs"
+
+[[test]]
+name = "bundled_proto_consistent"
+path = "tests/bundled_proto_consistent.rs"
+
 [dependencies.anyhow]
 version = "1.0.53"
 
 [dependencies.indexmap]
-version = "1.8.0"
+version = "2.0.0"
 
 [dependencies.log]
-version = "0.*"
+version = "0.4"
 
 [dependencies.protobuf]
-version = "=3.1.0"
+version = "=3.7.1"
 
 [dependencies.protobuf-support]
-version = "=3.1.0"
+version = "=3.7.1"
 
 [dependencies.tempfile]
 version = "3.2.0"

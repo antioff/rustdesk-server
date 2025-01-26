@@ -1,28 +1,34 @@
-use crate::msgs::enums::ProtocolVersion;
+use core::fmt;
 
-/// A TLS protocl version supported by rustls.
+use crate::enums::ProtocolVersion;
+
+/// A TLS protocol version supported by rustls.
 ///
 /// All possible instances of this class are provided by the library in
 /// the [`ALL_VERSIONS`] array, as well as individually as [`TLS12`]
 /// and [`TLS13`].
-#[derive(Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(Eq, PartialEq)]
 pub struct SupportedProtocolVersion {
     /// The TLS enumeration naming this version.
     pub version: ProtocolVersion,
-    is_private: (),
+}
+
+impl fmt::Debug for SupportedProtocolVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.version.fmt(f)
+    }
 }
 
 /// TLS1.2
 #[cfg(feature = "tls12")]
 pub static TLS12: SupportedProtocolVersion = SupportedProtocolVersion {
     version: ProtocolVersion::TLSv1_2,
-    is_private: (),
 };
 
 /// TLS1.3
 pub static TLS13: SupportedProtocolVersion = SupportedProtocolVersion {
     version: ProtocolVersion::TLSv1_3,
-    is_private: (),
 };
 
 /// A list of all the protocol versions supported by rustls.
@@ -39,11 +45,25 @@ pub static ALL_VERSIONS: &[&SupportedProtocolVersion] = &[
 /// versions.
 pub static DEFAULT_VERSIONS: &[&SupportedProtocolVersion] = ALL_VERSIONS;
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Copy)]
 pub(crate) struct EnabledVersions {
     #[cfg(feature = "tls12")]
     tls12: Option<&'static SupportedProtocolVersion>,
     tls13: Option<&'static SupportedProtocolVersion>,
+}
+
+impl fmt::Debug for EnabledVersions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut list = &mut f.debug_list();
+        #[cfg(feature = "tls12")]
+        if let Some(v) = self.tls12 {
+            list = list.entry(v);
+        }
+        if let Some(v) = self.tls13 {
+            list = list.entry(v);
+        }
+        list.finish()
+    }
 }
 
 impl EnabledVersions {

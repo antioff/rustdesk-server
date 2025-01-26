@@ -5,6 +5,165 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/) and this
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.27.4] - 2024-01-20
+
+Add ability to omit the basename cleanly, without leading underscore
+([issue #153](https://github.com/emabee/flexi_logger/issues/153),
+kudos to [krystejj](https://github.com/krystejj).
+
+## [0.27.3] - 2023-11-10
+
+Fix [issue #152](https://github.com/emabee/flexi_logger/issues/152).
+
+## [0.27.2] - 2023-09-27
+
+Fix wrong timestamp handling for the second rotation (second part of issue #150).
+
+## [0.27.1] - 2023-09-27
+
+Fix issues with sub-second rotations and with cleanup when all logfiles should be compressed
+(issue #150).
+
+## [0.27.0] - 2023-09-20
+
+Revise, and modify the signature of, `LoggerHande::existing_log_files()` (version bump).
+
+Extend the trait `LogWriter` with an optional method `rotate`.
+
+Extend impact of `LoggerHande::trigger_rotation()` to all configured writers.
+
+## [0.26.1] - 2023-09-19
+
+Introduce new naming variants that work without `_rCURRENT` files: `Naming::TimestampsDirect`
+and `Naming::NumbersDirect` (fixes #127).
+
+Improve documentation of filename handling.
+
+Introduce `LoggerHandle.trigger_rotation()` (fixes #147).
+
+## [0.26.0] - 2023-08-30
+
+Re-open output also for other writers (fixes #143).
+
+Rename method to re-open output from LoggerHandle (leads to version bump).
+
+Use `dep:` in Cargo.toml for references to most dependencies, in order to avoid implicit "features".
+
+Fix #145 (minor internal optimization).
+
+## [0.25.6] - 2023-07-28
+
+Add methods
+`LoggerHandle::adapt_duplication_to_stderr` and  `LoggerHandle::adapt_duplication_to_stdout`
+(realizes issue #142).
+
+Extend docu on providing custom format.
+
+Use rust-script instead of cargo-script for qualification scripts.
+
+Update dependencies.
+
+## [0.25.5] - 2023-05-25
+
+Use display (rather than debug) formatting for thread names
+(kudos to [mpalmer](https://github.com/mpalmer)).
+
+## [0.25.4] - 2023-05-05
+
+Add `LoggerHandle::existing_log_files()`.
+
+## [0.25.3] - 2023-03-04
+
+Introduce additional `WriteMode` variant `SupportCapture`.
+
+## [0.25.2] - 2023-03-02
+
+Replace dependency `atty` with `is-terminal`, due to
+[RUSTSEC-2021-0145](https://rustsec.org/advisories/RUSTSEC-2021-0145).
+
+## [0.25.1] - 2023-02-06
+
+Use chrono's support for rfc3339. Improve tests for `DeferredNow`.
+
+## [0.25.0] - 2023-02-03
+
+Fix issues #132 and #133.
+
+Update dependencies.
+
+Bump MSRV to 1.60, because toml needs it now.
+
+Improve documentation of feature dependencies.
+
+Minor stuff.
+
+## [0.24.2] - 2022-12-15
+
+Move from unmaintained `ansi_term` to `nu-ansi-term`.
+
+Fix new clippies.
+
+## [0.24.1] - 2022-11-01
+
+Some improvements in respect to `use_utc`:
+
+- add method DeferredNow::now_utc_owned()
+- documentation
+- test improvement
+
+## [0.24.0] - 2022-10-06
+
+Revert back to using `chrono`, since `chrono` is now fortunately maintained again and its timezone
+handling is fixed meanwhile
+
+- this change largely reverts the changes done for [0.19.6]
+- a version bump is necessary since this affects the API, e.g. in `DeferredNow`
+- the feature `use_chrono_for_offset` became obsolete and is removed
+
+On linux and Mac, improve the logic that handles the issue described again in
+[issue-122](https://github.com/emabee/flexi_logger/issues/122).
+
+## [0.23.3] - 2022-09-11
+
+Re-introduce `LoggerHandle::clone()`.
+
+## [0.23.2] - 2022-09-06
+
+Fix security advisory (see #117) by replacing the dependency from `notify 4.0` with
+`notify-debouncer-mini 0.2` (which depends on `notify 5.0`). As a side-effect,
+the thread `flexi_logger-specfile-watcher` is replaced with `notify-rs debouncer loop`.
+
+Adapt and simplify the submodule `trc` a bit.
+
+## [0.23.1] - 2022-09-02
+
+Fix a panic that can happen if `Naming::Timestamps` and `FileSpec::o_suffix(None)` are used and
+rotation happens within a second ([issue-116](https://github.com/emabee/flexi_logger/issues/116)).
+
+Bump MSRV to 1.59 (because the `time` crate did this).
+
+## [0.23.0] - 2022-08-04
+
+Switch to edition 2021, use latest patch of `time` version "0.3",
+bump minimal supported rust version to "1.57.0".
+
+## [0.22.6] - 2022-08-03
+
+Add interconversions between log::LevelFilter and flexi_logger::Duplicate
+(kudos to [rlee287](https://github.com/rlee287)).
+
+## [0.22.5] - 2022-06-03
+
+Only depend on the parts of crossbeam that are used (kudos to
+[bsilver8192](https://github.com/bsilver8192)).
+
+## [0.22.4] - 2022-06-03
+
+Add support for Rfc3164 to `SyslogWriter` (kudos to [mbodmer](https://github.com/mbodmer)).
+
+Add `Clone` and `Copy` implementations to enum Duplicate (kudos to
+[ComplexSpaces](complexspacescode@gmail.com)).
+
 ## [0.22.3] -  2022-02-01
 
 Code maintenance: remove the feature "external_rotation".
@@ -114,7 +273,7 @@ Implement async mode also for `log_to_stdout()` and `log_to_stderr()`.
 ## [0.18.0] - 2021-06-02
 
 Significant API revision, to better cope with new features and for better readability/applicability.
-<br>
+
 Most important changes:
 
 - Better error handling in factory methods:
@@ -199,8 +358,10 @@ Improve color handling
 - introduce AdaptiveFormat for a clearer API
 - Support using feature `atty` without provided coloring
 - Extend example `colors` to provide insight in how AdaptiveFormat works
-- Remove the deprecated method `Logger::do_not_log()`; use `log_target()` with `LogTarget::DevNull` instead.
-- Remove deprecated method `Logger::o_log_to_file()`; use  `log_target()` instead. The clearer convenience method `Logger::log_to_file()` is still available.
+- Remove the deprecated method `Logger::do_not_log()`;
+  use `log_target()` with `LogTarget::DevNull` instead.
+- Remove deprecated method `Logger::o_log_to_file()`; use  `log_target()` instead.
+  The clearer convenience method `Logger::log_to_file()` is still available.
 
 Improve the compression feature. Solves [issue-65](https://github.com/emabee/flexi_logger/issues/65).
 

@@ -1,4 +1,4 @@
-use crate::{DeferredNow, FormatFunction};
+use crate::{DeferredNow, FlexiLoggerError, FormatFunction};
 use log::Record;
 
 /// Writes to a single log output stream.
@@ -33,11 +33,37 @@ pub trait LogWriter: Sync + Send {
     ///
     /// The default implementation is a no-op.
     fn format(&mut self, format: FormatFunction) {
-        let _ = format;
+        _ = format;
     }
 
     /// Cleanup open resources, if necessary.
     fn shutdown(&self) {}
+
+    /// Re-open the current output, if meaningful.
+    ///
+    /// This method is called from
+    /// [`LoggerHandle::reopen_output`](crate::LoggerHandle::reopen_output)
+    /// for all registered additional writers.
+    ///
+    /// # Errors
+    ///
+    /// Depend on registered writers.
+    fn reopen_output(&self) -> Result<(), FlexiLoggerError> {
+        Ok(())
+    }
+
+    /// Rotate the current output, if meaningful.
+    ///
+    /// This method is called from
+    /// [`LoggerHandle::trigger_rotation`](crate::LoggerHandle::trigger_rotation)
+    /// for all registered additional writers.
+    ///
+    /// # Errors
+    ///
+    /// Depend on registered writers.
+    fn rotate(&self) -> Result<(), FlexiLoggerError> {
+        Ok(())
+    }
 
     // Takes a vec with three patterns per line that represent the log line,
     // compares the written log with the expected lines,

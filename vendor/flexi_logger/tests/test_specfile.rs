@@ -25,7 +25,9 @@ mod a {
             )
             .format(detailed_format)
             .start_with_specfile(&specfile)
-            .unwrap_or_else(|e| panic!("Logger initialization failed because: {}", e));
+            .unwrap_or_else(|e| panic!("Logger initialization failed because: {e}"));
+
+        assert!(specfile.exists());
 
         error!("This is an error-0");
         warn!("This is a warning-0");
@@ -34,7 +36,7 @@ mod a {
         trace!("This is a trace-0");
 
         eprintln!(
-            "[{}] ===== behave like many editors: rename and recreate, as warn",
+            "[{}] ===== behave like many editors: rename and recreate; set to warn",
             super::test_utils::now_local()
         );
         {
@@ -64,7 +66,7 @@ mod a {
         trace!("This is a trace-1");
 
         eprintln!(
-            "[{}] ===== truncate and rewrite, update to error",
+            "[{}] ===== truncate and rewrite; set to error",
             super::test_utils::now_local()
         );
         {
@@ -74,10 +76,11 @@ mod a {
                 .open(&specfile)
                 .unwrap();
             file.write_all(
-                b"
-                global_level = 'error'
-                [modules]
-                ",
+                "\
+                global_level = 'error'\n\
+                [modules]\n\
+                "
+                .as_bytes(),
             )
             .unwrap();
         }

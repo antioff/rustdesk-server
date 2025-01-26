@@ -4,8 +4,8 @@ fn main() {
 
     #[cfg(feature = "colors")]
     {
-        use ansi_term::Color;
-        use atty::Stream::{Stderr, Stdout};
+        use is_terminal::IsTerminal;
+        use nu_ansi_term::Color;
 
         for i in 0..=255 {
             println!("{}: {}", i, Color::Fixed(i).paint(i.to_string()));
@@ -13,7 +13,7 @@ fn main() {
 
         println!();
 
-        if atty::is(Stdout) {
+        if std::io::stdout().is_terminal() {
             println!(
                 "Stdout is considered a tty - \
                  flexi_logger::AdaptiveFormat will use colors",
@@ -25,7 +25,7 @@ fn main() {
             );
         }
 
-        if atty::is(Stderr) {
+        if std::io::stderr().is_terminal() {
             println!(
                 "Stderr is considered a tty - \
                  flexi_logger::AdaptiveFormat will use colors",
@@ -38,7 +38,7 @@ fn main() {
         }
 
         #[cfg(target_os = "windows")]
-        if ansi_term::enable_ansi_support().is_err() {
+        if nu_ansi_term::enable_ansi_support().is_err() {
             println!("Unsupported windows console detected, coloring will likely not work");
         }
 

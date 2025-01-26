@@ -1,7 +1,3 @@
-#[cfg(feature = "atty")]
-use crate::formats::AdaptiveFormat;
-#[cfg(feature = "specfile_without_notification")]
-use crate::logger_handle::LogSpecSubscriber;
 use crate::{
     filter::LogLineFilter,
     flexi_logger::FlexiLogger,
@@ -13,16 +9,30 @@ use crate::{
     Cleanup, Criterion, DeferredNow, FileSpec, FlexiLoggerError, FormatFunction, LogSpecification,
     LoggerHandle, Naming, WriteMode,
 };
-
-use std::collections::HashMap;
-#[cfg(feature = "specfile_without_notification")]
-use std::io::Read;
-#[cfg(feature = "specfile_without_notification")]
-use std::path::Path;
+use log::LevelFilter;
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::{Arc, RwLock},
     time::Duration,
+};
+
+#[cfg(feature = "is-terminal")]
+use crate::formats::AdaptiveFormat;
+#[cfg(feature = "is-terminal")]
+use is_terminal::IsTerminal;
+
+#[cfg(feature = "specfile_without_notification")]
+use {crate::logger_handle::LogSpecSubscriber, std::io::Read, std::path::Path};
+
+#[cfg(feature = "specfile")]
+use {
+    crate::util::{eprint_err, ErrorCode},
+    notify_debouncer_mini::{
+        new_debouncer,
+        notify::{RecommendedWatcher, RecursiveMode},
+        DebounceEventResult, Debouncer,
+    },
 };
 
 /// The entry-point for using `flexi_logger`.
@@ -114,7 +124,7 @@ impl Logger {
         #[cfg(feature = "colors")]
         #[cfg(windows)]
         {
-            ansi_term::enable_ansi_support().ok();
+            nu_ansi_term::enable_ansi_support().ok();
         }
 
         Self {
@@ -125,17 +135,21 @@ impl Logger {
             format_for_file: default_format,
 
             #[cfg(feature = "colors")]
-            format_for_stdout: AdaptiveFormat::Default.format_function(if cfg!(feature = "atty") {
-                atty::is(atty::Stream::Stdout)
-            } else {
-                false
-            }),
+            format_for_stdout: AdaptiveFormat::Default.format_function(
+                if cfg!(feature = "is-terminal") {
+                    std::io::stdout().is_terminal()
+                } else {
+                    false
+                },
+            ),
             #[cfg(feature = "colors")]
-            format_for_stderr: AdaptiveFormat::Default.format_function(if cfg!(feature = "atty") {
-                atty::is(atty::Stream::Stderr)
-            } else {
-                false
-            }),
+            format_for_stderr: AdaptiveFormat::Default.format_function(
+                if cfg!(feature = "is-terminal") {
+                    std::io::stderr().is_terminal()
+                } else {
+                    false
+                },
+            ),
 
             #[cfg(not(feature = "colors"))]
             format_for_stdout: default_format,
@@ -173,9 +187,7 @@ impl Logger {
 
     /// Log is written to a file.
     ///
-    ///
-    /// The default filename pattern is `<program_name>_<date>_<time>.<suffix>`,
-    ///  e.g. `myprog_2015-07-08_10-44-11.log`.
+    /// See [`FileSpec`] for details about the filename pattern.
     ///
     /// You can duplicate to stdout and stderr, and you can add additional writers.
     #[must_use]
@@ -298,11 +310,11 @@ impl Logger {
     /// Coloring is used if `stderr` is a tty.
     ///
     /// Regarding the default, see [`Logger::format`].
-    #[cfg_attr(docsrs, doc(cfg(feature = "atty")))]
-    #[cfg(feature = "atty")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "is-terminal")))]
+    #[cfg(feature = "is-terminal")]
     #[must_use]
     pub fn adaptive_format_for_stderr(mut self, adaptive_format: AdaptiveFormat) -> Self {
-        self.format_for_stderr = adaptive_format.format_function(atty::is(atty::Stream::Stderr));
+        self.format_for_stderr = adaptive_format.format_function(std::io::stderr().is_terminal());
         self
     }
 
@@ -320,11 +332,11 @@ impl Logger {
     /// Coloring is used if `stdout` is a tty.
     ///
     /// Regarding the default, see [`Logger::format`].
-    #[cfg_attr(docsrs, doc(cfg(feature = "atty")))]
-    #[cfg(feature = "atty")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "is-terminal")))]
+    #[cfg(feature = "is-terminal")]
     #[must_use]
     pub fn adaptive_format_for_stdout(mut self, adaptive_format: AdaptiveFormat) -> Self {
-        self.format_for_stdout = adaptive_format.format_function(atty::is(atty::Stream::Stdout));
+        self.format_for_stdout = adaptive_format.format_function(std::io::stdout().is_terminal());
         self
     }
 
@@ -450,18 +462,6 @@ impl Logger {
         self
     }
 
-    /// Tries to make the logger react cooperatively if external tools rename or delete the log file.
-    #[deprecated(
-        since = "0.22.2",
-        note = "Use LoggerHandle::reopen_outputfile() instead"
-    )]
-    #[must_use]
-    #[cfg(feature = "external_rotation")]
-    pub fn watch_external_rotations(mut self) -> Self {
-        self.flwb = self.flwb.watch_external_rotations();
-        self
-    }
-
     /// Makes the logger use UTC timestamps rather than local timestamps.
     #[must_use]
     pub fn use_utc(mut self) -> Self {
@@ -542,9 +542,10 @@ impl Logger {
 /// so under normal circumstances no single message shuld appear.
 ///
 /// By default these error messages are printed to `stderr`.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub enum ErrorChannel {
     /// Write `flexi_logger`'s own error messages to `stderr`.
+    #[default]
     StdErr,
     /// Write `flexi_logger`'s own error messages to `stdout`.
     StdOut,
@@ -552,11 +553,6 @@ pub enum ErrorChannel {
     File(PathBuf),
     /// Don't write `flexi_logger`'s own error messages.
     DevNull,
-}
-impl Default for ErrorChannel {
-    fn default() -> Self {
-        ErrorChannel::StdErr
-    }
 }
 
 /// Alternative set of methods to control the behavior of the Logger.
@@ -671,14 +667,23 @@ impl Logger {
 
         let a_primary_writer = Arc::new(match self.log_target {
             LogTarget::StdOut => {
-                PrimaryWriter::stdout(self.format_for_stdout, self.flwb.get_write_mode())
+                if let WriteMode::SupportCapture = self.flwb.get_write_mode() {
+                    PrimaryWriter::test(true, self.format_for_stdout)
+                } else {
+                    PrimaryWriter::stdout(self.format_for_stdout, self.flwb.get_write_mode())
+                }
             }
             LogTarget::StdErr => {
-                PrimaryWriter::stderr(self.format_for_stderr, self.flwb.get_write_mode())
+                if let WriteMode::SupportCapture = self.flwb.get_write_mode() {
+                    PrimaryWriter::test(false, self.format_for_stderr)
+                } else {
+                    PrimaryWriter::stderr(self.format_for_stderr, self.flwb.get_write_mode())
+                }
             }
             LogTarget::Multi(use_file, mut o_writer) => PrimaryWriter::multi(
                 self.duplicate_err,
                 self.duplicate_out,
+                WriteMode::SupportCapture == *self.flwb.get_write_mode(),
                 self.format_for_stderr,
                 self.format_for_stdout,
                 if use_file {
@@ -794,16 +799,14 @@ impl Logger {
     /// # Errors
     ///
     /// Several variants of [`FlexiLoggerError`] can occur.
-    #[cfg_attr(docsrs, doc(cfg(feature = "specfile_without_notification")))]
+    #[cfg_attr(docsrs, doc(cfg(feature = "specfile")))]
     #[cfg(feature = "specfile_without_notification")]
     pub fn start_with_specfile<P: AsRef<Path>>(
         self,
         specfile: P,
     ) -> Result<LoggerHandle, FlexiLoggerError> {
-        // Make logging work, before caring for the specfile
-        let (boxed_logger, handle) = self.build()?;
+        let (boxed_logger, handle) = self.build_with_specfile(specfile)?;
         log::set_boxed_logger(boxed_logger)?;
-        subscribe_to_specfile(specfile, handle.clone())?;
         Ok(handle)
     }
 
@@ -816,31 +819,91 @@ impl Logger {
     /// # Errors
     ///
     /// Several variants of [`FlexiLoggerError`] can occur.
+    #[cfg_attr(docsrs, doc(cfg(feature = "specfile")))]
     #[cfg(feature = "specfile_without_notification")]
     pub fn build_with_specfile<P: AsRef<Path>>(
         self,
         specfile: P,
     ) -> Result<(Box<dyn log::Log>, LoggerHandle), FlexiLoggerError> {
-        let (boxed_log, handle) = self.build()?;
-        subscribe_to_specfile(specfile, handle.clone())?;
+        let (boxed_log, mut handle) = self.build()?;
+
+        let specfile = specfile.as_ref();
+        synchronize_subscriber_with_specfile(&mut handle.writers_handle, specfile)?;
+
+        #[cfg(feature = "specfile")]
+        {
+            handle.ao_specfile_watcher = Some(Arc::new(create_specfile_watcher(
+                specfile,
+                handle.writers_handle.clone(),
+            )?));
+        }
+
         Ok((boxed_log, handle))
     }
 }
 
-#[cfg(feature = "specfile_without_notification")]
-pub(crate) fn subscribe_to_specfile<P: AsRef<Path>, S: LogSpecSubscriber>(
-    specfile: P,
+// Reread the specfile when it was updated
+#[cfg(feature = "specfile")]
+pub(crate) fn create_specfile_watcher<S: LogSpecSubscriber>(
+    specfile: &Path,
     mut subscriber: S,
-) -> Result<(), FlexiLoggerError> {
-    let specfile = specfile.as_ref();
-    synchronize_subscriber_with_specfile(&mut subscriber, specfile)?;
+) -> Result<Debouncer<RecommendedWatcher>, FlexiLoggerError> {
+    let specfile = specfile
+        .canonicalize()
+        .map_err(FlexiLoggerError::SpecfileIo)?;
+    let clone = specfile.clone();
+    let parent = clone.parent().unwrap(/*cannot fail*/);
 
-    #[cfg(feature = "specfile")]
-    crate::threads::start_specfile_watcher_thread(specfile, subscriber)?;
-    Ok(())
+    let mut debouncer = new_debouncer(
+        std::time::Duration::from_millis(1000),
+        None, // <--- goes away with notify-debouncer-mini version 0.4
+        move |res: DebounceEventResult| match res {
+            Ok(events) => events.iter().for_each(|e| {
+                if e.path
+                    .canonicalize()
+                    .map(|x| x == specfile)
+                    .unwrap_or(false)
+                {
+                    log_spec_string_from_file(&specfile)
+                        .map_err(FlexiLoggerError::SpecfileIo)
+                        .and_then(LogSpecification::from_toml)
+                        .and_then(|spec| subscriber.set_new_spec(spec))
+                        .map_err(|e| {
+                            eprint_err(
+                                ErrorCode::LogSpecFile,
+                                "continuing with previous log specification, because \
+                                            rereading the log specification file failed",
+                                &e,
+                            );
+                        })
+                        .ok();
+                }
+            }),
+            Err(errors) => errors.iter().for_each(|e| {
+                eprint_err(
+                    ErrorCode::LogSpecFile,
+                    "error while watching the specfile",
+                    &e,
+                );
+            }),
+            // Err(e) => eprint_err(
+            //     ErrorCode::LogSpecFile,
+            //     "error while watching the specfile",
+            //     &e,
+            // ),
+        },
+    )
+    .unwrap();
+
+    debouncer
+        .watcher()
+        .watch(parent, RecursiveMode::NonRecursive)
+        .unwrap();
+
+    Ok(debouncer)
 }
 
-// If the specfile exists, read the file and update the log_spec from it;
+// If the specfile exists, read the file and update the subscriber's logspec from it;
 // otherwise try to create the file, with the current spec as content, under the specified name.
 #[cfg(feature = "specfile_without_notification")]
 pub(crate) fn synchronize_subscriber_with_specfile<S: LogSpecSubscriber>(
@@ -861,7 +924,7 @@ pub(crate) fn synchronize_subscriber_with_specfile<S: LogSpecSubscriber>(
 
     if Path::is_file(specfile) {
         let s = log_spec_string_from_file(specfile).map_err(FlexiLoggerError::SpecfileIo)?;
-        subscriber.set_new_spec(LogSpecification::from_toml(&s)?)?;
+        subscriber.set_new_spec(LogSpecification::from_toml(s)?)?;
     } else {
         if let Some(specfolder) = specfile.parent() {
             std::fs::DirBuilder::new()
@@ -891,20 +954,59 @@ pub(crate) fn log_spec_string_from_file<P: AsRef<Path>>(
 }
 
 /// Used to control which messages are to be duplicated to stderr, when `log_to_file()` is used.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub enum Duplicate {
     /// No messages are duplicated.
-    None,
+    None = 0,
     /// Only error messages are duplicated.
-    Error,
+    Error = 1,
     /// Error and warn messages are duplicated.
-    Warn,
+    Warn = 2,
     /// Error, warn, and info messages are duplicated.
-    Info,
+    Info = 3,
     /// Error, warn, info, and debug messages are duplicated.
-    Debug,
+    Debug = 4,
     /// All messages are duplicated.
-    Trace,
+    Trace = 5,
     /// All messages are duplicated.
-    All,
+    All = 6,
+}
+impl From<u8> for Duplicate {
+    fn from(val: u8) -> Self {
+        match val {
+            0 => Duplicate::None,
+            1 => Duplicate::Error,
+            2 => Duplicate::Warn,
+            3 => Duplicate::Info,
+            4 => Duplicate::Debug,
+            5 => Duplicate::Trace,
+            6 => Duplicate::All,
+            _ => unreachable!(),
+        }
+    }
+}
+
+impl From<LevelFilter> for Duplicate {
+    fn from(level: LevelFilter) -> Self {
+        match level {
+            LevelFilter::Off => Duplicate::None,
+            LevelFilter::Error => Duplicate::Error,
+            LevelFilter::Warn => Duplicate::Warn,
+            LevelFilter::Info => Duplicate::Info,
+            LevelFilter::Debug => Duplicate::Debug,
+            LevelFilter::Trace => Duplicate::Trace,
+        }
+    }
+}
+impl From<Duplicate> for LevelFilter {
+    fn from(level: Duplicate) -> Self {
+        match level {
+            Duplicate::None => LevelFilter::Off,
+            Duplicate::Error => LevelFilter::Error,
+            Duplicate::Warn => LevelFilter::Warn,
+            Duplicate::Info => LevelFilter::Info,
+            Duplicate::Debug => LevelFilter::Debug,
+            Duplicate::Trace | Duplicate::All => LevelFilter::Trace,
+        }
+    }
 }

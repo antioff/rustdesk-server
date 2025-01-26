@@ -22,7 +22,7 @@ fn work(value: u8) {
 
     let mut logger = Logger::try_with_str("info")
         .unwrap()
-        .log_to_file(FileSpec::default().directory(&test_utils::dir()));
+        .log_to_file(FileSpec::default().directory(test_utils::dir()));
 
     {
         logger = logger.write_mode(WriteMode::Async);
@@ -47,23 +47,29 @@ fn work(value: u8) {
     };
 
     {
+        // start logger, and force its immediate drop
         let _logger_handle = logger
             .start()
-            .unwrap_or_else(|e| panic!("Logger initialization failed with {}", e));
+            .unwrap_or_else(|e| panic!("Logger initialization failed with {e}"));
     }
 
     error!("This is an error message");
     warn!("This is a warning");
     info!("This is an info message");
     debug!("This is a debug message - you must not see it!");
+    debug!("This is a debug message - you must not see it!");
+    debug!("This is a debug message - you must not see it!");
+    trace!("This is a trace message - you must not see it!");
+    trace!("This is a trace message - you must not see it!");
     trace!("This is a trace message - you must not see it!");
 
     if value == 2 {
-        assert_eq!(
-            BufReader::new(File::open(err_file).unwrap())
-                .lines()
-                .count(),
-            6 // two lines per failing error, warn, or info call
+        let lines = BufReader::new(File::open(err_file).unwrap())
+            .lines()
+            .count();
+        assert!(
+            lines == 6 // two lines per failing error, warn, or info call
+         || lines == 8 // two more lines if UTC issue applies
         );
     }
 }

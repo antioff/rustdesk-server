@@ -9,11 +9,20 @@
 # will likely look very different (and much more reasonable).
 # See Cargo.toml.orig for the original contents.
 
+bin = []
+example = []
+test = []
+
 [package]
 edition = "2018"
 name = "async-speed-limit"
 version = "0.3.1"
 authors = ["The TiKV Project Developers"]
+build = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
 description = "Asynchronously speed-limiting multiple byte streams"
 readme = "README.md"
 license = "MIT OR Apache-2.0"
@@ -22,8 +31,13 @@ repository = "https://github.com/tikv/async-speed-limit"
 [package.metadata.docs.rs]
 all-features = true
 
+[lib]
+name = "async_speed_limit"
+path = "src/lib.rs"
+
 [[bench]]
 name = "standard_clock"
+path = "benches/standard_clock.rs"
 harness = false
 
 [dependencies]

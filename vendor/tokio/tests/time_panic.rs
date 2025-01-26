@@ -1,5 +1,6 @@
 #![warn(rust_2018_idioms)]
-#![cfg(feature = "full")]
+#![cfg(all(feature = "full", not(target_os = "wasi")))] // Wasi doesn't support panic recovery
+#![cfg(panic = "unwind")]
 
 use futures::future;
 use std::error::Error;
@@ -15,7 +16,7 @@ use support::panic::test_panic;
 #[test]
 fn pause_panic_caller() -> Result<(), Box<dyn Error>> {
     let panic_location_file = test_panic(|| {
-        let rt = basic();
+        let rt = current_thread();
 
         rt.block_on(async {
             time::pause();
@@ -32,7 +33,7 @@ fn pause_panic_caller() -> Result<(), Box<dyn Error>> {
 #[test]
 fn resume_panic_caller() -> Result<(), Box<dyn Error>> {
     let panic_location_file = test_panic(|| {
-        let rt = basic();
+        let rt = current_thread();
 
         rt.block_on(async {
             time::resume();
@@ -75,7 +76,7 @@ fn timeout_panic_caller() -> Result<(), Box<dyn Error>> {
         // Runtime without `enable_time` so it has no current timer set.
         let rt = Builder::new_current_thread().build().unwrap();
         rt.block_on(async {
-            let _ = timeout(Duration::from_millis(5), future::pending::<()>());
+            let _timeout = timeout(Duration::from_millis(5), future::pending::<()>());
         });
     });
 
@@ -85,7 +86,7 @@ fn timeout_panic_caller() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn basic() -> Runtime {
+fn current_thread() -> Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

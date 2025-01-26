@@ -1,9 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
 // Note: If you change this test, change 'trivial_bounds-feature-gate.rs' at the same time.
 
 // trivial_bounds
 // Tracking issue: https://github.com/rust-lang/rust/issues/48214
 #![feature(trivial_bounds)]
 #![deny(trivial_bounds)]
+#![allow(dead_code)]
 
 use std::marker::{PhantomData, PhantomPinned};
 

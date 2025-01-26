@@ -1,21 +1,32 @@
 use crate::{DeferredNow, FlexiLoggerError};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use time::{format_description::FormatItem, macros::format_description};
 
 /// Builder object for specifying the name and path of the log output file.
 ///
-/// ```rust
-/// # use flexi_logger::FileSpec;
-/// assert_eq!(
-///     FileSpec::default()
-///         .directory("/a/b/c")
-///         .basename("foo")
-///         .suppress_timestamp()
-///         .suffix("bar"),
-///     FileSpec::try_from("/a/b/c/foo.bar").unwrap()
-/// );
-/// ```
+/// The filename is built from several partially optional components, using this pattern:
+///
+/// ```<basename>[_<discriminant>][_<date>_<time>][_infix][.<suffix>]```
+///
+/// The default filename pattern without rotation uses the program name as basename,
+/// no discriminant, the timestamp of the program start, and the suffix `.log`,
+/// e.g.
+///
+/// ```myprog_2015-07-08_10-44-11.log```.
+///
+/// This ensures that with every program start a new trace file is written that can easily
+/// be associated with a concrete program run.
+///
+/// When the timestamp is suppressed with [`FileSpec::suppress_timestamp`],
+/// you get a fixed output file.
+/// It is then worth considering whether a new program start should discard
+/// the content of an already existing outputfile or if it should append its new content to it
+/// (see [`Logger::append`](crate::Logger::append)).
+///
+/// With rotation the timestamp is by default suppressed and instead the infix is used.
+/// The infix always starts with "_r". For more details how its precise content can be influenced,
+/// see [`Naming`](crate::Naming).
+///
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct FileSpec {
     pub(crate) directory: PathBuf,
@@ -51,6 +62,17 @@ impl FileSpec {
     /// If it exists, it must be a file, not a folder.
     /// If necessary, parent folders will be created.
     ///
+    /// ```rust
+    /// # use flexi_logger::FileSpec;
+    /// assert_eq!(
+    ///     FileSpec::default()
+    ///         .directory("/a/b/c")
+    ///         .basename("foo")
+    ///         .suppress_timestamp()
+    ///         .suffix("bar"),
+    ///     FileSpec::try_from("/a/b/c/foo.bar").unwrap()
+    /// );
+    /// ```
     /// # Errors
     ///
     /// [`FlexiLoggerError::OutputBadFile`] if the given path exists and is a folder.
@@ -72,6 +94,14 @@ impl FileSpec {
                 use_utc: false,
             })
         }
+    }
+
+    /// Makes the logger not include a basename into the names of the log files
+    ///
+    /// Equivalent to `basename("")`.
+    #[must_use]
+    pub fn suppress_basename(self) -> Self {
+        self.basename("")
     }
 
     /// The specified String is used as the basename of the log file name,
@@ -178,7 +208,11 @@ impl FileSpec {
         self.directory.clone()
     }
 
-    /// Creates a `PathBuf` to the described log file.
+    pub(crate) fn get_suffix(&self) -> Option<String> {
+        self.o_suffix.clone()
+    }
+
+    /// Derives a `PathBuf` from the spec and the given infix.
     ///
     /// It is composed like this:
     ///  `<directory>/<basename>_<discr>_<timestamp><infix>.<suffix>`
@@ -188,10 +222,11 @@ impl FileSpec {
         filename.reserve(50);
 
         if let Some(discriminant) = &self.o_discriminant {
-            filename.push('_');
+            FileSpec::separate_with_underscore(&mut filename);
             filename.push_str(discriminant);
         }
         if let Some(timestamp) = &self.timestamp_cfg.get_timestamp() {
+            FileSpec::separate_with_underscore(&mut filename);
             filename.push_str(timestamp);
         }
         if let Some(infix) = o_infix {
@@ -207,21 +242,27 @@ impl FileSpec {
         p_path
     }
 
-    // <directory>/<basename>_<discr>_<timestamp><infix>.<suffix>
-    pub(crate) fn as_glob_pattern(&self, o_infix: Option<&str>, o_suffix: Option<&str>) -> String {
+    fn separate_with_underscore(filename: &mut String) {
+        if !filename.is_empty() {
+            filename.push('_');
+        }
+    }
+
+    // <directory>/<basename>_<discr>_<timestamp><infix_pattern>.<suffix>
+    pub(crate) fn as_glob_pattern(&self, infix_pattern: &str, o_suffix: Option<&str>) -> String {
         let mut filename = self.basename.clone();
         filename.reserve(50);
 
         if let Some(discriminant) = &self.o_discriminant {
-            filename.push('_');
+            FileSpec::separate_with_underscore(&mut filename);
             filename.push_str(discriminant);
         }
         if let Some(timestamp) = &self.timestamp_cfg.get_timestamp() {
+            FileSpec::separate_with_underscore(&mut filename);
             filename.push_str(timestamp);
         }
-        if let Some(infix) = o_infix {
-            filename.push_str(infix);
-        };
+        filename.push_str(infix_pattern);
+
         match o_suffix {
             Some(s) => {
                 filename.push('.');
@@ -241,8 +282,7 @@ impl FileSpec {
     }
 }
 
-const TS_USCORE_DASHES_USCORE_DASHES: &[FormatItem<'static>] =
-    format_description!("_[year]-[month]-[day]_[hour]-[minute]-[second]");
+const TS_USCORE_DASHES_USCORE_DASHES: &str = "%Y-%m-%d_%H-%M-%S";
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 enum TimestampCfg {
@@ -253,12 +293,11 @@ enum TimestampCfg {
 impl TimestampCfg {
     fn get_timestamp(&self) -> Option<String> {
         match self {
-            Self::Default | Self::Yes => {
-                Some(
-                    DeferredNow::now_local()
-                    .format(TS_USCORE_DASHES_USCORE_DASHES).unwrap(/*ok*/),
-                )
-            }
+            Self::Default | Self::Yes => Some(
+                DeferredNow::new()
+                    .format(TS_USCORE_DASHES_USCORE_DASHES)
+                    .to_string(),
+            ),
             Self::No => None,
         }
     }
@@ -266,9 +305,20 @@ impl TimestampCfg {
 
 #[cfg(test)]
 mod test {
-    use super::FileSpec;
+    use super::{FileSpec, TimestampCfg};
     use std::path::{Path, PathBuf};
-    use time::{format_description, PrimitiveDateTime};
+
+    #[test]
+    fn test_timstamp_cfg() {
+        let ts = TimestampCfg::Yes;
+        let s = ts.get_timestamp().unwrap(/* OK */);
+        let bytes = s.into_bytes();
+        assert_eq!(bytes[4], b'-');
+        assert_eq!(bytes[7], b'-');
+        assert_eq!(bytes[10], b'_');
+        assert_eq!(bytes[13], b'-');
+        assert_eq!(bytes[16], b'-');
+    }
 
     #[test]
     fn test_default() {
@@ -276,13 +326,14 @@ mod test {
         assert_file_spec(&path, &PathBuf::from("."), true, "log");
     }
 
+    // todo: does not support suppress_timestamp & suppress_basename & use discriminant
     fn assert_file_spec(path: &Path, folder: &Path, with_timestamp: bool, suffix: &str) {
         // check folder
         assert_eq!(
             path.parent().unwrap(), // .canonicalize().unwrap()
             folder                  // .canonicalize().unwrap()
         );
-        // check filestem
+        // check file stem
         //  - should start with progname
         let progname = PathBuf::from(std::env::args().next().unwrap())
             .file_stem()
@@ -298,33 +349,21 @@ mod test {
             .to_string();
         assert!(
             stem.starts_with(&progname),
-            "stem: {:?}, progname: {:?}",
-            stem,
-            progname
+            "stem: {stem:?}, progname: {progname:?}",
         );
         if with_timestamp {
             // followed by _ and timestamp
             assert_eq!(stem.as_bytes()[progname.len()], b'_');
             let s_ts = &stem[progname.len() + 1..];
             assert!(
-                PrimitiveDateTime::parse(
-                    s_ts,
-                    &format_description::parse(
-                    "[year]-[month]-[day]_[hour]-[minute]-[second]"
-                )
-                .unwrap(/*ok*/)
-                )
-                .is_ok(),
-                "s_ts: \"{}\"",
-                s_ts
+                chrono::NaiveDateTime::parse_from_str(s_ts, "%Y-%m-%d_%H-%M-%S").is_ok(),
+                "s_ts: \"{s_ts}\"",
             );
         } else {
             assert_eq!(
                 stem.as_bytes().len(),
                 progname.len(),
-                "stem: {:?}, progname: {:?}",
-                stem,
-                progname
+                "stem: {stem:?}, progname: {progname:?}",
             );
         }
 
@@ -394,6 +433,7 @@ mod test {
                 .as_pathbuf(None);
             // check folder
             assert_eq!(path.parent().unwrap(), PathBuf::from("/a/b/c"));
+
             // check filestem
             //  - should start with progname
             let stem = path
@@ -431,17 +471,26 @@ mod test {
 
     #[test]
     fn test_discriminant() {
-        {
-            let path = FileSpec::try_from("/a/b/c/d_foo_bar.trc")
-                .unwrap()
-                .directory("/x/y/z")
-                .o_suffix(Some("txt"))
-                .o_discriminant(Some("1234"))
-                .as_pathbuf(None);
-            assert_eq!(
-                path.file_name().unwrap().to_str().unwrap(),
-                "d_foo_bar_1234.txt"
-            );
-        }
+        let path = FileSpec::try_from("/a/b/c/d_foo_bar.trc")
+            .unwrap()
+            .directory("/x/y/z")
+            .o_suffix(Some("txt"))
+            .o_discriminant(Some("1234"))
+            .as_pathbuf(None);
+        assert_eq!(
+            path.file_name().unwrap().to_str().unwrap(),
+            "d_foo_bar_1234.txt"
+        );
+    }
+
+    #[test]
+    fn test_suppress_basename() {
+        let path = FileSpec::try_from("/a/b/c/d_foo_bar.trc")
+            .unwrap()
+            .suppress_basename()
+            .o_suffix(Some("txt"))
+            .o_discriminant(Some("1234"))
+            .as_pathbuf(None);
+        assert_eq!(path.file_name().unwrap().to_str().unwrap(), "1234.txt");
     }
 }

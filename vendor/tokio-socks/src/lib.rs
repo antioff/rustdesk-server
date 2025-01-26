@@ -1,18 +1,18 @@
-use either::Either;
-use futures_util::{
-    future,
-    stream::{self, Once, Stream},
-};
 use std::{
     borrow::Cow,
-    io,
+    io::Result as IoResult,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, ToSocketAddrs},
     pin::Pin,
     task::{Context, Poll},
     vec,
 };
 
+use either::Either;
 pub use error::Error;
+use futures_util::{
+    future,
+    stream::{self, Once, Stream},
+};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -51,7 +51,8 @@ impl<'a> ToProxyAddrs for &'a [SocketAddr] {
     type Output = ProxyAddrsStream;
 
     fn to_proxy_addrs(&self) -> Self::Output {
-        ProxyAddrsStream(Some(io::Result::Ok(self.to_vec().into_iter())))
+        let addrs = self.to_vec();
+        ProxyAddrsStream(Some(IoResult::Ok(addrs.into_iter())))
     }
 }
 
@@ -79,7 +80,7 @@ impl<'a, T: ToProxyAddrs + ?Sized> ToProxyAddrs for &'a T {
     }
 }
 
-pub struct ProxyAddrsStream(Option<io::Result<vec::IntoIter<SocketAddr>>>);
+pub struct ProxyAddrsStream(Option<IoResult<vec::IntoIter<SocketAddr>>>);
 
 impl Stream for ProxyAddrsStream {
     type Item = Result<SocketAddr>;
@@ -97,7 +98,7 @@ impl Stream for ProxyAddrsStream {
 }
 
 /// A SOCKS connection target.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum TargetAddr<'a> {
     /// Connect to an IP address.
     Ip(SocketAddr),
@@ -109,16 +110,6 @@ pub enum TargetAddr<'a> {
     Domain(Cow<'a, str>, u16),
 }
 
-impl<'a> std::convert::From<TargetAddr<'a>> for SocketAddr {
-    fn from(item: TargetAddr<'a>) -> Self {
-        if let TargetAddr::Ip(addr) = item {
-            addr
-        } else {
-            SocketAddr::from(([0, 0, 0, 0], 0))                  
-        }                                                    
-    }                                                        
-}
-
 impl<'a> TargetAddr<'a> {
     /// Creates owned `TargetAddr` by cloning. It is usually used to eliminate
     /// the lifetime bound.
@@ -128,26 +119,12 @@ impl<'a> TargetAddr<'a> {
             TargetAddr::Domain(domain, port) => TargetAddr::Domain(String::from(domain.clone()).into(), *port),
         }
     }
-
-    pub fn port(&self) -> u16 {
-        match self {
-            TargetAddr::Ip(addr) => addr.port(),
-            TargetAddr::Domain(_, port) => *port,
-        }
-    }
-
-    pub fn set_port(&mut self, port: u16) {
-        match self {
-            TargetAddr::Ip(addr) => addr.set_port(port),
-            TargetAddr::Domain(_, p) => *p = port,
-        }
-    }
 }
 
 impl<'a> ToSocketAddrs for TargetAddr<'a> {
     type Iter = Either<std::option::IntoIter<SocketAddr>, std::vec::IntoIter<SocketAddr>>;
 
-    fn to_socket_addrs(&self) -> io::Result<Self::Iter> {
+    fn to_socket_addrs(&self) -> IoResult<Self::Iter> {
         Ok(match self {
             TargetAddr::Ip(addr) => Either::Left(addr.to_socket_addrs()?),
             TargetAddr::Domain(domain, port) => Either::Right((&**domain, *port).to_socket_addrs()?),
@@ -266,15 +243,6 @@ where T: IntoTargetAddr<'a> + Copy
     }
 }
 
-impl<'a> ToString for TargetAddr<'a> {
-    fn to_string(&self) -> String {
-        match self {
-            Self::Ip(addr) => addr.to_string(),
-            Self::Domain(d, p) => format!("{}:{}", d, p),
-        }
-    }
-}
-
 /// Authentication methods
 #[derive(Debug)]
 enum Authentication<'a> {
@@ -292,14 +260,15 @@ impl<'a> Authentication<'a> {
 }
 
 mod error;
+pub mod io;
 pub mod tcp;
-pub mod udp;
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use futures_executor::block_on;
     use futures_util::StreamExt;
+
+    use super::*;
 
     fn to_proxy_addrs<T: ToProxyAddrs>(t: T) -> Result<Vec<SocketAddr>> {
         Ok(block_on(t.to_proxy_addrs().map(Result::unwrap).collect()))
@@ -316,7 +285,7 @@ mod tests {
     #[test]
     fn converts_socket_addr_ref_to_proxy_addrs() -> Result<()> {
         let addr = SocketAddr::from(([1, 1, 1, 1], 443));
-        let res = to_proxy_addrs(&addr)?;
+        let res = to_proxy_addrs(addr)?;
         assert_eq!(&res[..], &[addr]);
         Ok(())
     }
@@ -342,15 +311,13 @@ mod tests {
         let addr = SocketAddr::from(([1, 1, 1, 1], 443));
         let res = into_target_addr(addr)?;
         assert_eq!(TargetAddr::Ip(addr), res);
-        let addr2: SocketAddr = res.into();
-        assert_eq!(addr, addr2);
         Ok(())
     }
 
     #[test]
     fn converts_socket_addr_ref_to_target_addr() -> Result<()> {
         let addr = SocketAddr::from(([1, 1, 1, 1], 443));
-        let res = into_target_addr(&addr)?;
+        let res = into_target_addr(addr)?;
         assert_eq!(TargetAddr::Ip(addr), res);
         Ok(())
     }
@@ -406,30 +373,5 @@ mod tests {
         assert!(into_target_addr(addr).is_err());
         let addr = "www.example.com:65536";
         assert!(into_target_addr(addr).is_err());
-    }
-
-    #[test]
-    fn target_addr_to_string() {
-        let domain = "www.example.com:80";
-        let res = into_target_addr(domain).unwrap().to_string();
-        assert_eq!(domain, res.as_str());
-
-        let domain = "0.0.0.0:80";
-        let res = into_target_addr(domain).unwrap().to_string();
-        assert_eq!(domain, res.as_str());
-    }
-
-    #[test]
-    fn target_addr_set_port() {
-        let domain = "www.example.com:80";
-        let mut res = into_target_addr(domain).unwrap();
-        let port = 16u16;
-        res.set_port(16u16);
-        assert_eq!(port, res.port());
-
-        let domain = "0.0.0.0:80";
-        let mut res = into_target_addr(domain).unwrap();
-        res.set_port(16u16);
-        assert_eq!(port, res.port());
     }
 }

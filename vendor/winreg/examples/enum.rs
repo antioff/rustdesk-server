@@ -1,9 +1,8 @@
-// Copyright 2015, Igor Shaula
+// Copyright 2023, Igor Shaula
 // Licensed under the MIT License <LICENSE or
 // http://opensource.org/licenses/MIT>. This file
 // may not be copied, modified, or distributed
 // except according to those terms.
-extern crate winreg;
 use std::io;
 use winreg::enums::*;
 use winreg::RegKey;
@@ -13,7 +12,7 @@ fn main() -> io::Result<()> {
     for i in RegKey::predef(HKEY_CLASSES_ROOT)
         .enum_keys()
         .map(|x| x.unwrap())
-        .filter(|x| x.starts_with("."))
+        .filter(|x| x.starts_with('.'))
     {
         println!("{}", i);
     }

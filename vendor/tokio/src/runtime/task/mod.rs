@@ -2,52 +2,53 @@
 //!
 //! The task module contains the code that manages spawned tasks and provides a
 //! safe API for the rest of the runtime to use. Each task in a runtime is
-//! stored in an OwnedTasks or LocalOwnedTasks object.
+//! stored in an `OwnedTasks` or `LocalOwnedTasks` object.
 //!
 //! # Task reference types
 //!
 //! A task is usually referenced by multiple handles, and there are several
 //! types of handles.
 //!
-//!  * OwnedTask - tasks stored in an OwnedTasks or LocalOwnedTasks are of this
+//!  * `OwnedTask` - tasks stored in an `OwnedTasks` or `LocalOwnedTasks` are of this
 //!    reference type.
 //!
-//!  * JoinHandle - each task has a JoinHandle that allows access to the output
+//!  * `JoinHandle` - each task has a `JoinHandle` that allows access to the output
 //!    of the task.
 //!
-//!  * Waker - every waker for a task has this reference type. There can be any
+//!  * `Waker` - every waker for a task has this reference type. There can be any
 //!    number of waker references.
 //!
-//!  * Notified - tracks whether the task is notified.
+//!  * `Notified` - tracks whether the task is notified.
 //!
-//!  * Unowned - this task reference type is used for tasks not stored in any
+//!  * `Unowned` - this task reference type is used for tasks not stored in any
 //!    runtime. Mainly used for blocking tasks, but also in tests.
 //!
 //! The task uses a reference count to keep track of how many active references
-//! exist. The Unowned reference type takes up two ref-counts. All other
+//! exist. The `Unowned` reference type takes up two ref-counts. All other
 //! reference types take up a single ref-count.
 //!
 //! Besides the waker type, each task has at most one of each reference type.
 //!
 //! # State
 //!
-//! The task stores its state in an atomic usize with various bitfields for the
+//! The task stores its state in an atomic `usize` with various bitfields for the
 //! necessary information. The state has the following bitfields:
 //!
-//!  * RUNNING - Tracks whether the task is currently being polled or cancelled.
+//!  * `RUNNING` - Tracks whether the task is currently being polled or cancelled.
 //!    This bit functions as a lock around the task.
 //!
-//!  * COMPLETE - Is one once the future has fully completed and has been
+//!  * `COMPLETE` - Is one once the future has fully completed and has been
 //!    dropped. Never unset once set. Never set together with RUNNING.
 //!
-//!  * NOTIFIED - Tracks whether a Notified object currently exists.
+//!  * `NOTIFIED` - Tracks whether a Notified object currently exists.
 //!
-//!  * CANCELLED - Is set to one for tasks that should be cancelled as soon as
+//!  * `CANCELLED` - Is set to one for tasks that should be cancelled as soon as
 //!    possible. May take any value for completed tasks.
 //!
-//!  * JOIN_INTEREST - Is set to one if there exists a JoinHandle.
+//!  * `JOIN_INTEREST` - Is set to one if there exists a `JoinHandle`.
 //!
-//!  * JOIN_WAKER - Is set to one if the JoinHandle has set a waker.
+//!  * `JOIN_WAKER` - Acts as an access control bit for the join handle waker. The
+//!    protocol for its usage is described below.
 //!
 //! The rest of the bits are used for the ref-count.
 //!
@@ -58,7 +59,7 @@
 //!
 //!  * The state field is accessed with atomic instructions.
 //!
-//!  * The OwnedTask reference has exclusive access to the `owned` field.
+//!  * The `OwnedTask` reference has exclusive access to the `owned` field.
 //!
 //!  * The Notified reference has exclusive access to the `queue_next` field.
 //!
@@ -66,15 +67,57 @@
 //!    is otherwise immutable and anyone can access the field immutably without
 //!    synchronization.
 //!
-//!  * If COMPLETE is one, then the JoinHandle has exclusive access to the
+//!  * If COMPLETE is one, then the `JoinHandle` has exclusive access to the
 //!    stage field. If COMPLETE is zero, then the RUNNING bitfield functions as
 //!    a lock for the stage field, and it can be accessed only by the thread
 //!    that set RUNNING to one.
 //!
-//!  * If JOIN_WAKER is zero, then the JoinHandle has exclusive access to the
-//!    join handle waker. If JOIN_WAKER and COMPLETE are both one, then the
-//!    thread that set COMPLETE to one has exclusive access to the join handle
-//!    waker.
+//!  * The waker field may be concurrently accessed by different threads: in one
+//!    thread the runtime may complete a task and *read* the waker field to
+//!    invoke the waker, and in another thread the task's `JoinHandle` may be
+//!    polled, and if the task hasn't yet completed, the `JoinHandle` may *write*
+//!    a waker to the waker field. The `JOIN_WAKER` bit ensures safe access by
+//!    multiple threads to the waker field using the following rules:
+//!
+//!    1. `JOIN_WAKER` is initialized to zero.
+//!
+//!    2. If `JOIN_WAKER` is zero, then the `JoinHandle` has exclusive (mutable)
+//!       access to the waker field.
+//!
+//!    3. If `JOIN_WAKER` is one, then the `JoinHandle` has shared (read-only)
+//!       access to the waker field.
+//!
+//!    4. If `JOIN_WAKER` is one and COMPLETE is one, then the runtime has shared
+//!       (read-only) access to the waker field.
+//!
+//!    5. If the `JoinHandle` needs to write to the waker field, then the
+//!       `JoinHandle` needs to (i) successfully set `JOIN_WAKER` to zero if it is
+//!       not already zero to gain exclusive access to the waker field per rule
+//!       2, (ii) write a waker, and (iii) successfully set `JOIN_WAKER` to one.
+//!       If the `JoinHandle` unsets `JOIN_WAKER` in the process of being dropped
+//!       to clear the waker field, only steps (i) and (ii) are relevant.
+//!
+//!    6. The `JoinHandle` can change `JOIN_WAKER` only if COMPLETE is zero (i.e.
+//!       the task hasn't yet completed). The runtime can change `JOIN_WAKER` only
+//!       if COMPLETE is one.
+//!
+//!    7. If `JOIN_INTEREST` is zero and COMPLETE is one, then the runtime has
+//!       exclusive (mutable) access to the waker field. This might happen if the
+//!       `JoinHandle` gets dropped right after the task completes and the runtime
+//!       sets the `COMPLETE` bit. In this case the runtime needs the mutable access
+//!       to the waker field to drop it.
+//!
+//!    Rule 6 implies that the steps (i) or (iii) of rule 5 may fail due to a
+//!    race. If step (i) fails, then the attempt to write a waker is aborted. If
+//!    step (iii) fails because COMPLETE is set to one by another thread after
+//!    step (i), then the waker field is cleared. Once COMPLETE is one (i.e.
+//!    task has completed), the `JoinHandle` will not modify `JOIN_WAKER`. After the
+//!    runtime sets COMPLETE to one, it invokes the waker if there is one so in this
+//!    case when a task completes the `JOIN_WAKER` bit implicates to the runtime
+//!    whether it should invoke the waker or not. After the runtime is done with
+//!    using the waker during task completion, it unsets the `JOIN_WAKER` bit to give
+//!    the `JoinHandle` exclusive access again so that it is able to drop the waker
+//!    at a later point.
 //!
 //! All other fields are immutable and can be accessed immutably without
 //! synchronization by anyone.
@@ -90,18 +133,18 @@
 //! the RUNNING field, so exclusive access is ensured.
 //!
 //! When the task completes, exclusive access to the output is transferred to
-//! the JoinHandle. If the JoinHandle is already dropped when the transition to
+//! the `JoinHandle`. If the `JoinHandle` is already dropped when the transition to
 //! complete happens, the thread performing that transition retains exclusive
 //! access to the output and should immediately drop it.
 //!
 //! ## Non-Send futures
 //!
-//! If a future is not Send, then it is bound to a LocalOwnedTasks.  The future
-//! will only ever be polled or dropped given a LocalNotified or inside a call
-//! to LocalOwnedTasks::shutdown_all. In either case, it is guaranteed that the
+//! If a future is not Send, then it is bound to a `LocalOwnedTasks`.  The future
+//! will only ever be polled or dropped given a `LocalNotified` or inside a call
+//! to `LocalOwnedTasks::shutdown_all`. In either case, it is guaranteed that the
 //! future is on the right thread.
 //!
-//! If the task is never removed from the LocalOwnedTasks, then it is leaked, so
+//! If the task is never removed from the `LocalOwnedTasks`, then it is leaked, so
 //! there is no risk that the task is dropped on some other thread when the last
 //! ref-count drops.
 //!
@@ -109,21 +152,21 @@
 //!
 //! When a task completes, the output is placed in the stage of the task. Then,
 //! a transition that sets COMPLETE to true is performed, and the value of
-//! JOIN_INTEREST when this transition happens is read.
+//! `JOIN_INTEREST` when this transition happens is read.
 //!
-//! If JOIN_INTEREST is zero when the transition to COMPLETE happens, then the
+//! If `JOIN_INTEREST` is zero when the transition to COMPLETE happens, then the
 //! output is immediately dropped.
 //!
-//! If JOIN_INTEREST is one when the transition to COMPLETE happens, then the
-//! JoinHandle is responsible for cleaning up the output. If the output is not
+//! If `JOIN_INTEREST` is one when the transition to COMPLETE happens, then the
+//! `JoinHandle` is responsible for cleaning up the output. If the output is not
 //! Send, then this happens:
 //!
 //!  1. The output is created on the thread that the future was polled on. Since
 //!     only non-Send futures can have non-Send output, the future was polled on
 //!     the thread that the future was spawned from.
-//!  2. Since JoinHandle<Output> is not Send if Output is not Send, the
-//!     JoinHandle is also on the thread that the future was spawned from.
-//!  3. Thus, the JoinHandle will not move the output across threads when it
+//!  2. Since `JoinHandle<Output>` is not Send if Output is not Send, the
+//!     `JoinHandle` is also on the thread that the future was spawned from.
+//!  3. Thus, the `JoinHandle` will not move the output across threads when it
 //!     takes or drops the output.
 //!
 //! ## Recursive poll/shutdown
@@ -144,66 +187,47 @@ use self::core::Cell;
 use self::core::Header;
 
 mod error;
-#[allow(unreachable_pub)] // https://github.com/rust-lang/rust/issues/57411
 pub use self::error::JoinError;
 
 mod harness;
 use self::harness::Harness;
 
-cfg_rt_multi_thread! {
-    mod inject;
-    pub(super) use self::inject::Inject;
-}
+mod id;
+#[cfg_attr(not(tokio_unstable), allow(unreachable_pub, unused_imports))]
+pub use id::{id, try_id, Id};
 
-#[cfg(all(feature = "rt", any(tokio_unstable, test)))]
+#[cfg(feature = "rt")]
 mod abort;
 mod join;
 
-#[cfg(all(feature = "rt", any(tokio_unstable, test)))]
-#[allow(unreachable_pub)] // https://github.com/rust-lang/rust/issues/57411
+#[cfg(feature = "rt")]
 pub use self::abort::AbortHandle;
 
-#[allow(unreachable_pub)] // https://github.com/rust-lang/rust/issues/57411
 pub use self::join::JoinHandle;
 
 mod list;
 pub(crate) use self::list::{LocalOwnedTasks, OwnedTasks};
 
 mod raw;
-use self::raw::RawTask;
+pub(crate) use self::raw::RawTask;
 
 mod state;
 use self::state::State;
 
 mod waker;
 
+cfg_taskdump! {
+    pub(crate) mod trace;
+}
+
 use crate::future::Future;
 use crate::util::linked_list;
+use crate::util::sharded_list;
 
+use crate::runtime::TaskCallback;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 use std::{fmt, mem};
-
-/// An opaque ID that uniquely identifies a task relative to all other currently
-/// running tasks.
-///
-/// # Notes
-///
-/// - Task IDs are unique relative to other *currently running* tasks. When a
-///   task completes, the same ID may be used for another task.
-/// - Task IDs are *not* sequential, and do not indicate the order in which
-///   tasks are spawned, what runtime a task is spawned on, or any other data.
-///
-/// **Note**: This is an [unstable API][unstable]. The public API of this type
-/// may break in 1.x releases. See [the documentation on unstable
-/// features][unstable] for details.
-///
-/// [unstable]: crate#unstable-features
-#[cfg_attr(docsrs, doc(cfg(all(feature = "rt", tokio_unstable))))]
-#[cfg_attr(not(tokio_unstable), allow(unreachable_pub))]
-// TODO(eliza): there's almost certainly no reason not to make this `Copy` as well...
-#[derive(Clone, Debug, Hash, Eq, PartialEq)]
-pub struct Id(u64);
 
 /// An owned handle to the task, tracked by ref count.
 #[repr(transparent)]
@@ -232,7 +256,7 @@ pub(crate) struct LocalNotified<S: 'static> {
     _not_send: PhantomData<*const ()>,
 }
 
-/// A task that is not owned by any OwnedTasks. Used for blocking tasks.
+/// A task that is not owned by any `OwnedTasks`. Used for blocking tasks.
 /// This type holds two ref-counts.
 pub(crate) struct UnownedTask<S: 'static> {
     raw: RawTask,
@@ -246,6 +270,12 @@ unsafe impl<S> Sync for UnownedTask<S> {}
 /// Task result sent back.
 pub(crate) type Result<T> = std::result::Result<T, JoinError>;
 
+/// Hooks for scheduling tasks which are needed in the task harness.
+#[derive(Clone)]
+pub(crate) struct TaskHarnessScheduleHooks {
+    pub(crate) task_terminate_callback: Option<TaskCallback>,
+}
+
 pub(crate) trait Schedule: Sync + Sized + 'static {
     /// The task has completed work and is ready to be released. The scheduler
     /// should release it immediately and return it. The task module will batch
@@ -256,6 +286,8 @@ pub(crate) trait Schedule: Sync + Sized + 'static {
 
     /// Schedule the task
     fn schedule(&self, task: Notified<Self>);
+
+    fn hooks(&self) -> TaskHarnessScheduleHooks;
 
     /// Schedule the task to run in the near future, yielding the thread to
     /// other tasks.
@@ -271,7 +303,7 @@ pub(crate) trait Schedule: Sync + Sized + 'static {
 
 cfg_rt! {
     /// This is the constructor for a new task. Three references to the task are
-    /// created. The first task reference is usually put into an OwnedTasks
+    /// created. The first task reference is usually put into an `OwnedTasks`
     /// immediately. The Notified is sent to the scheduler as an ordinary
     /// notification.
     fn new_task<T, S>(
@@ -284,7 +316,7 @@ cfg_rt! {
         T: Future + 'static,
         T::Output: 'static,
     {
-        let raw = RawTask::new::<T, S>(task, scheduler, id.clone());
+        let raw = RawTask::new::<T, S>(task, scheduler, id);
         let task = Task {
             raw,
             _p: PhantomData,
@@ -293,7 +325,7 @@ cfg_rt! {
             raw,
             _p: PhantomData,
         });
-        let join = JoinHandle::new(raw, id);
+        let join = JoinHandle::new(raw);
 
         (task, notified, join)
     }
@@ -324,15 +356,59 @@ cfg_rt! {
 }
 
 impl<S: 'static> Task<S> {
-    unsafe fn from_raw(ptr: NonNull<Header>) -> Task<S> {
+    unsafe fn new(raw: RawTask) -> Task<S> {
         Task {
-            raw: RawTask::from_raw(ptr),
+            raw,
             _p: PhantomData,
         }
     }
 
+    unsafe fn from_raw(ptr: NonNull<Header>) -> Task<S> {
+        Task::new(RawTask::from_raw(ptr))
+    }
+
+    #[cfg(all(
+        tokio_unstable,
+        tokio_taskdump,
+        feature = "rt",
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64")
+    ))]
+    pub(super) fn as_raw(&self) -> RawTask {
+        self.raw
+    }
+
     fn header(&self) -> &Header {
         self.raw.header()
+    }
+
+    fn header_ptr(&self) -> NonNull<Header> {
+        self.raw.header_ptr()
+    }
+
+    cfg_taskdump! {
+        /// Notify the task for task dumping.
+        ///
+        /// Returns `None` if the task has already been notified.
+        pub(super) fn notify_for_tracing(&self) -> Option<Notified<S>> {
+            if self.as_raw().state().transition_to_notified_for_tracing() {
+                // SAFETY: `transition_to_notified_for_tracing` increments the
+                // refcount.
+                Some(unsafe { Notified(Task::new(self.raw)) })
+            } else {
+                None
+            }
+        }
+
+        /// Returns a [task ID] that uniquely identifies this task relative to other
+        /// currently spawned tasks.
+        ///
+        /// [task ID]: crate::task::Id
+        #[cfg(tokio_unstable)]
+        pub(crate) fn id(&self) -> crate::task::Id {
+            // Safety: The header pointer is valid.
+            unsafe { Header::get_id(self.raw.header_ptr()) }
+        }
     }
 }
 
@@ -342,30 +418,22 @@ impl<S: 'static> Notified<S> {
     }
 }
 
-cfg_rt_multi_thread! {
-    impl<S: 'static> Notified<S> {
-        unsafe fn from_raw(ptr: NonNull<Header>) -> Notified<S> {
-            Notified(Task::from_raw(ptr))
-        }
+impl<S: 'static> Notified<S> {
+    pub(crate) unsafe fn from_raw(ptr: RawTask) -> Notified<S> {
+        Notified(Task::new(ptr))
     }
+}
 
-    impl<S: 'static> Task<S> {
-        fn into_raw(self) -> NonNull<Header> {
-            let ret = self.raw.header_ptr();
-            mem::forget(self);
-            ret
-        }
-    }
-
-    impl<S: 'static> Notified<S> {
-        fn into_raw(self) -> NonNull<Header> {
-            self.0.into_raw()
-        }
+impl<S: 'static> Notified<S> {
+    pub(crate) fn into_raw(self) -> RawTask {
+        let raw = self.0.raw;
+        mem::forget(self);
+        raw
     }
 }
 
 impl<S: Schedule> Task<S> {
-    /// Pre-emptively cancels the task as part of the shutdown process.
+    /// Preemptively cancels the task as part of the shutdown process.
     pub(crate) fn shutdown(self) {
         let raw = self.raw;
         mem::forget(self);
@@ -385,7 +453,7 @@ impl<S: Schedule> LocalNotified<S> {
 impl<S: Schedule> UnownedTask<S> {
     // Used in test of the inject queue.
     #[cfg(test)]
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     pub(super) fn into_notified(self) -> Notified<S> {
         Notified(self.into_task())
     }
@@ -421,7 +489,7 @@ impl<S: Schedule> UnownedTask<S> {
     }
 
     pub(crate) fn shutdown(self) {
-        self.into_task().shutdown()
+        self.into_task().shutdown();
     }
 }
 
@@ -473,50 +541,19 @@ unsafe impl<S> linked_list::Link for Task<S> {
     }
 
     unsafe fn pointers(target: NonNull<Header>) -> NonNull<linked_list::Pointers<Header>> {
-        // Not super great as it avoids some of looms checking...
-        NonNull::from(target.as_ref().owned.with_mut(|ptr| &mut *ptr))
+        self::core::Trailer::addr_of_owned(Header::get_trailer(target))
     }
 }
 
-impl fmt::Display for Id {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl Id {
-    // When 64-bit atomics are available, use a static `AtomicU64` counter to
-    // generate task IDs.
-    //
-    // Note(eliza): we _could_ just use `crate::loom::AtomicU64`, which switches
-    // between an atomic and mutex-based implementation here, rather than having
-    // two separate functions for targets with and without 64-bit atomics.
-    // However, because we can't use the mutex-based implementation in a static
-    // initializer directly, the 32-bit impl also has to use a `OnceCell`, and I
-    // thought it was nicer to avoid the `OnceCell` overhead on 64-bit
-    // platforms...
-    cfg_has_atomic_u64! {
-        pub(crate) fn next() -> Self {
-            use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-            static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-            Self(NEXT_ID.fetch_add(1, Relaxed))
-        }
-    }
-
-    cfg_not_has_atomic_u64! {
-        pub(crate) fn next() -> Self {
-            use once_cell::sync::Lazy;
-            use crate::loom::sync::Mutex;
-
-            static NEXT_ID: Lazy<Mutex<u64>> = Lazy::new(|| Mutex::new(1));
-            let mut lock = NEXT_ID.lock();
-            let id = *lock;
-            *lock += 1;
-            Self(id)
-        }
-    }
-
-    pub(crate) fn as_u64(&self) -> u64 {
-        self.0
+/// # Safety
+///
+/// The id of a task is never changed after creation of the task, so the return value of
+/// `get_shard_id` will not change. (The cast may throw away the upper 32 bits of the task id, but
+/// the shard id still won't change from call to call.)
+unsafe impl<S> sharded_list::ShardedListItem for Task<S> {
+    unsafe fn get_shard_id(target: NonNull<Self::Target>) -> usize {
+        // SAFETY: The caller guarantees that `target` points at a valid task.
+        let task_id = unsafe { Header::get_id(target) };
+        task_id.0.get() as usize
     }
 }

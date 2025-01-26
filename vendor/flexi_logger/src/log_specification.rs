@@ -96,13 +96,42 @@ impl LogSpecification {
         Self::default()
     }
 
-    /// Returns a `LogSpecification` where the global tracelevel is set to info.
+    /// Returns a `LogSpecification` where the global tracelevel is set to `LevelFilter::Error`.
+    #[must_use]
+    pub fn error() -> Self {
+        Self::new_with(LevelFilter::Error)
+    }
+
+    /// Returns a `LogSpecification` where the global tracelevel is set to `LevelFilter::Warn`.
+    #[must_use]
+    pub fn warn() -> Self {
+        Self::new_with(LevelFilter::Warn)
+    }
+
+    /// Returns a `LogSpecification` where the global tracelevel is set to `LevelFilter::Info`.
     #[must_use]
     pub fn info() -> Self {
+        Self::new_with(LevelFilter::Info)
+    }
+
+    /// Returns a `LogSpecification` where the global tracelevel is set to `LevelFilter::Debug`.
+    #[must_use]
+    pub fn debug() -> Self {
+        Self::new_with(LevelFilter::Debug)
+    }
+
+    /// Returns a `LogSpecification` where the global tracelevel is set to `LevelFilter::Trace`.
+    #[must_use]
+    pub fn trace() -> Self {
+        Self::new_with(LevelFilter::Trace)
+    }
+
+    #[must_use]
+    fn new_with(level_filter: LevelFilter) -> Self {
         Self {
             module_filters: vec![ModuleFilter {
                 module_name: None,
-                level_filter: LevelFilter::Info,
+                level_filter,
             }],
             #[cfg(feature = "textfilter")]
             textfilter: None,
@@ -124,7 +153,7 @@ impl LogSpecification {
         let filter = parts.next();
         if parts.next().is_some() {
             push_err(
-                &format!("invalid log spec '{}' (too many '/'s), ignoring it", spec),
+                &format!("invalid log spec '{spec}' (too many '/'s), ignoring it"),
                 &mut parse_errs,
             );
             return parse_err(parse_errs, Self::off());
@@ -174,7 +203,7 @@ impl LogSpecification {
                     }
                     _ => {
                         push_err(
-                            &format!("invalid part in log spec '{}', ignoring it", s),
+                            &format!("invalid part in log spec '{s}', ignoring it"),
                             &mut parse_errs,
                         );
                         continue;
@@ -191,7 +220,7 @@ impl LogSpecification {
         let textfilter = filter.and_then(|filter| match Regex::new(filter) {
             Ok(re) => Some(Box::new(re)),
             Err(e) => {
-                push_err(&format!("invalid regex filter - {}", e), &mut parse_errs);
+                push_err(&format!("invalid regex filter - {e}"), &mut parse_errs);
                 None
             }
         });
@@ -217,7 +246,7 @@ impl LogSpecification {
     /// [`FlexiLoggerError::Parse`] if the input is malformed.
     pub fn env() -> Result<Self, FlexiLoggerError> {
         match env::var("RUST_LOG") {
-            Ok(spec) => Self::parse(&spec),
+            Ok(spec) => Self::parse(spec),
             Err(..) => Ok(Self::off()),
         }
     }
@@ -231,7 +260,7 @@ impl LogSpecification {
     pub fn env_or_parse<S: AsRef<str>>(given_spec: S) -> Result<Self, FlexiLoggerError> {
         env::var("RUST_LOG")
             .map_err(|_e| FlexiLoggerError::Poison /*wrong, but only dummy*/)
-            .and_then(|value| Self::parse(&value))
+            .and_then(Self::parse)
             .or_else(|_| Self::parse(given_spec.as_ref()))
     }
 
@@ -249,6 +278,7 @@ impl LogSpecification {
     ///
     /// [`FlexiLoggerError::Parse`] if the input is malformed.
     #[cfg(feature = "specfile_without_notification")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "specfile")))]
     pub fn from_toml<S: AsRef<str>>(s: S) -> Result<Self, FlexiLoggerError> {
         #[derive(Clone, Debug, serde_derive::Deserialize)]
         struct LogSpecFileFormat {
@@ -281,7 +311,7 @@ impl LogSpecification {
             Some(s) => match Regex::new(&s) {
                 Ok(re) => Some(Box::new(re)),
                 Err(e) => {
-                    push_err(&format!("invalid regex filter - {}", e), &mut parse_errs);
+                    push_err(&format!("invalid regex filter - {e}"), &mut parse_errs);
                     None
                 }
             },
@@ -307,6 +337,7 @@ impl LogSpecification {
     ///
     /// [`FlexiLoggerError::SpecfileIo`] if writing fails.
     #[cfg(feature = "specfile_without_notification")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "specfile")))]
     pub fn to_toml(&self, w: &mut dyn std::io::Write) -> Result<(), FlexiLoggerError> {
         self.to_toml_impl(w).map_err(FlexiLoggerError::SpecfileIo)
     }
@@ -470,10 +501,7 @@ fn contains_whitespace(s: &str, parse_errs: &mut String) -> bool {
     let result = s.chars().any(char::is_whitespace);
     if result {
         push_err(
-            &format!(
-                "ignoring invalid part in log spec '{}' (contains a whitespace)",
-                s
-            ),
+            &format!("ignoring invalid part in log spec '{s}' (contains a whitespace)"),
             parse_errs,
         );
     }
@@ -612,6 +640,7 @@ impl LogSpecBuilder {
     ///
     /// This method is only avaible if the dafault feature `textfilter` is not switched off.
     #[cfg(feature = "textfilter")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "textfilter")))]
     #[must_use]
     pub fn build_with_textfilter(&self, tf: Option<Regex>) -> LogSpecification {
         LogSpecification {

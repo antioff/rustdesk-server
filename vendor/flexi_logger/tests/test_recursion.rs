@@ -25,7 +25,7 @@ fn test_recursion() {
         logger.adaptive_format_for_stdout(AdaptiveFormat::Custom(my_format, my_colored_format));
     logger
         .start()
-        .unwrap_or_else(|e| panic!("Logger initialization failed because: {}", e));
+        .unwrap_or_else(|e| panic!("Logger initialization failed because: {e}"));
 
     let dummy = Dummy();
 
@@ -58,7 +58,7 @@ pub fn my_colored_format(
     record: &Record,
 ) -> Result<(), std::io::Error> {
     let level = record.level();
-    let style = ansi_term::Style::new().fg(ansi_term::Color::Fixed(165));
+    let style = nu_ansi_term::Style::new().fg(nu_ansi_term::Color::Fixed(165));
     write!(
         w,
         "{} [{}] {}",

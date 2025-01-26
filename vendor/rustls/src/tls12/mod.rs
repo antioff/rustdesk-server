@@ -1,174 +1,59 @@
-use crate::cipher::{MessageDecrypter, MessageEncrypter};
-use crate::conn::{CommonState, ConnectionRandoms, Side};
-use crate::kx;
+use alloc::boxed::Box;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt;
+
+use zeroize::Zeroize;
+
+use crate::common_state::{CommonState, Side};
+use crate::conn::ConnectionRandoms;
+use crate::crypto;
+use crate::crypto::cipher::{AeadKey, MessageDecrypter, MessageEncrypter, Tls12AeadAlgorithm};
+use crate::crypto::hash;
+use crate::enums::{AlertDescription, SignatureScheme};
+use crate::error::{Error, InvalidMessage};
 use crate::msgs::codec::{Codec, Reader};
-use crate::msgs::enums::{AlertDescription, ContentType};
-use crate::msgs::enums::{CipherSuite, SignatureScheme};
-use crate::msgs::handshake::KeyExchangeAlgorithm;
-use crate::suites::{BulkAlgorithm, CipherSuiteCommon, SupportedCipherSuite};
-use crate::Error;
-
-use ring::aead;
-use ring::digest::Digest;
-
-use std::fmt;
-
-mod cipher;
-pub(crate) use cipher::{AesGcm, ChaCha20Poly1305, Tls12AeadAlgorithm};
-
-mod prf;
-
-/// The TLS1.2 ciphersuite TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256.
-#[cfg(feature = "tls12")]
-pub static TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256: SupportedCipherSuite =
-    SupportedCipherSuite::Tls12(&Tls12CipherSuite {
-        common: CipherSuiteCommon {
-            suite: CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
-            bulk: BulkAlgorithm::Chacha20Poly1305,
-            aead_algorithm: &ring::aead::CHACHA20_POLY1305,
-        },
-        kx: KeyExchangeAlgorithm::ECDHE,
-        sign: TLS12_ECDSA_SCHEMES,
-        fixed_iv_len: 12,
-        explicit_nonce_len: 0,
-        aead_alg: &ChaCha20Poly1305,
-        hmac_algorithm: ring::hmac::HMAC_SHA256,
-    });
-
-/// The TLS1.2 ciphersuite TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
-#[cfg(feature = "tls12")]
-pub static TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256: SupportedCipherSuite =
-    SupportedCipherSuite::Tls12(&Tls12CipherSuite {
-        common: CipherSuiteCommon {
-            suite: CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
-            bulk: BulkAlgorithm::Chacha20Poly1305,
-            aead_algorithm: &ring::aead::CHACHA20_POLY1305,
-        },
-        kx: KeyExchangeAlgorithm::ECDHE,
-        sign: TLS12_RSA_SCHEMES,
-        fixed_iv_len: 12,
-        explicit_nonce_len: 0,
-        aead_alg: &ChaCha20Poly1305,
-        hmac_algorithm: ring::hmac::HMAC_SHA256,
-    });
-
-/// The TLS1.2 ciphersuite TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
-#[cfg(feature = "tls12")]
-pub static TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256: SupportedCipherSuite =
-    SupportedCipherSuite::Tls12(&Tls12CipherSuite {
-        common: CipherSuiteCommon {
-            suite: CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-            bulk: BulkAlgorithm::Aes128Gcm,
-            aead_algorithm: &ring::aead::AES_128_GCM,
-        },
-        kx: KeyExchangeAlgorithm::ECDHE,
-        sign: TLS12_RSA_SCHEMES,
-        fixed_iv_len: 4,
-        explicit_nonce_len: 8,
-        aead_alg: &AesGcm,
-        hmac_algorithm: ring::hmac::HMAC_SHA256,
-    });
-
-/// The TLS1.2 ciphersuite TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
-#[cfg(feature = "tls12")]
-pub static TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384: SupportedCipherSuite =
-    SupportedCipherSuite::Tls12(&Tls12CipherSuite {
-        common: CipherSuiteCommon {
-            suite: CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-            bulk: BulkAlgorithm::Aes256Gcm,
-            aead_algorithm: &ring::aead::AES_256_GCM,
-        },
-        kx: KeyExchangeAlgorithm::ECDHE,
-        sign: TLS12_RSA_SCHEMES,
-        fixed_iv_len: 4,
-        explicit_nonce_len: 8,
-        aead_alg: &AesGcm,
-        hmac_algorithm: ring::hmac::HMAC_SHA384,
-    });
-
-/// The TLS1.2 ciphersuite TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
-#[cfg(feature = "tls12")]
-pub static TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256: SupportedCipherSuite =
-    SupportedCipherSuite::Tls12(&Tls12CipherSuite {
-        common: CipherSuiteCommon {
-            suite: CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-            bulk: BulkAlgorithm::Aes128Gcm,
-            aead_algorithm: &ring::aead::AES_128_GCM,
-        },
-        kx: KeyExchangeAlgorithm::ECDHE,
-        sign: TLS12_ECDSA_SCHEMES,
-        fixed_iv_len: 4,
-        explicit_nonce_len: 8,
-        aead_alg: &AesGcm,
-        hmac_algorithm: ring::hmac::HMAC_SHA256,
-    });
-
-/// The TLS1.2 ciphersuite TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
-#[cfg(feature = "tls12")]
-pub static TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384: SupportedCipherSuite =
-    SupportedCipherSuite::Tls12(&Tls12CipherSuite {
-        common: CipherSuiteCommon {
-            suite: CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-            bulk: BulkAlgorithm::Aes256Gcm,
-            aead_algorithm: &ring::aead::AES_256_GCM,
-        },
-        kx: KeyExchangeAlgorithm::ECDHE,
-        sign: TLS12_ECDSA_SCHEMES,
-        fixed_iv_len: 4,
-        explicit_nonce_len: 8,
-        aead_alg: &AesGcm,
-        hmac_algorithm: ring::hmac::HMAC_SHA384,
-    });
-
-#[cfg(feature = "tls12")]
-static TLS12_ECDSA_SCHEMES: &[SignatureScheme] = &[
-    SignatureScheme::ED25519,
-    SignatureScheme::ECDSA_NISTP521_SHA512,
-    SignatureScheme::ECDSA_NISTP384_SHA384,
-    SignatureScheme::ECDSA_NISTP256_SHA256,
-];
-
-#[cfg(feature = "tls12")]
-static TLS12_RSA_SCHEMES: &[SignatureScheme] = &[
-    SignatureScheme::RSA_PSS_SHA512,
-    SignatureScheme::RSA_PSS_SHA384,
-    SignatureScheme::RSA_PSS_SHA256,
-    SignatureScheme::RSA_PKCS1_SHA512,
-    SignatureScheme::RSA_PKCS1_SHA384,
-    SignatureScheme::RSA_PKCS1_SHA256,
-];
+use crate::msgs::handshake::{KeyExchangeAlgorithm, KxDecode};
+use crate::suites::{CipherSuiteCommon, PartiallyExtractedSecrets, SupportedCipherSuite};
 
 /// A TLS 1.2 cipher suite supported by rustls.
-#[cfg(feature = "tls12")]
 pub struct Tls12CipherSuite {
     /// Common cipher suite fields.
     pub common: CipherSuiteCommon,
-    pub(crate) hmac_algorithm: ring::hmac::Algorithm,
+
+    /// How to compute the TLS1.2 PRF for the suite's hash function.
+    ///
+    /// If you have a TLS1.2 PRF implementation, you should directly implement the [`crypto::tls12::Prf`] trait.
+    ///
+    /// If not, you can implement the [`crypto::hmac::Hmac`] trait (and associated), and then use
+    /// [`crypto::tls12::PrfUsingHmac`].
+    pub prf_provider: &'static dyn crypto::tls12::Prf,
+
     /// How to exchange/agree keys.
+    ///
+    /// In TLS1.2, the key exchange method (eg, Elliptic Curve Diffie-Hellman with Ephemeral keys -- ECDHE)
+    /// is baked into the cipher suite, but the details to achieve it are negotiated separately.
+    ///
+    /// This controls how protocol messages (like the `ClientKeyExchange` message) are interpreted
+    /// once this cipher suite has been negotiated.
     pub kx: KeyExchangeAlgorithm,
 
     /// How to sign messages for authentication.
+    ///
+    /// This is a set of [`SignatureScheme`]s that are usable once this cipher suite has been
+    /// negotiated.
+    ///
+    /// The precise scheme used is then chosen from this set by the selected authentication key.
     pub sign: &'static [SignatureScheme],
 
-    /// How long the fixed part of the 'IV' is.
-    ///
-    /// This isn't usually an IV, but we continue the
-    /// terminology misuse to match the standard.
-    pub fixed_iv_len: usize,
-
-    /// This is a non-standard extension which extends the
-    /// key block to provide an initial explicit nonce offset,
-    /// in a deterministic and safe way.  GCM needs this,
-    /// chacha20poly1305 works this way by design.
-    pub explicit_nonce_len: usize,
-
-    pub(crate) aead_alg: &'static dyn Tls12AeadAlgorithm,
+    /// How to produce a [`MessageDecrypter`] or [`MessageEncrypter`]
+    /// from raw key material.
+    pub aead_alg: &'static dyn Tls12AeadAlgorithm,
 }
 
-#[cfg(feature = "tls12")]
 impl Tls12CipherSuite {
-    /// Resolve the set of supported `SignatureScheme`s from the
-    /// offered `SupportedSignatureSchemes`.  If we return an empty
+    /// Resolve the set of supported [`SignatureScheme`]s from the
+    /// offered signature schemes.  If we return an empty
     /// set, the handshake terminates.
     pub fn resolve_sig_schemes(&self, offered: &[SignatureScheme]) -> Vec<SignatureScheme> {
         self.sign
@@ -178,32 +63,30 @@ impl Tls12CipherSuite {
             .collect()
     }
 
-    /// Which hash function to use with this suite.
-    pub fn hash_algorithm(&self) -> &'static ring::digest::Algorithm {
-        self.hmac_algorithm.digest_algorithm()
+    /// Return `true` if this is backed by a FIPS-approved implementation.
+    ///
+    /// This means all the constituent parts that do cryptography return `true` for `fips()`.
+    pub fn fips(&self) -> bool {
+        self.common.fips() && self.prf_provider.fips() && self.aead_alg.fips()
     }
 }
 
-#[cfg(feature = "tls12")]
 impl From<&'static Tls12CipherSuite> for SupportedCipherSuite {
     fn from(s: &'static Tls12CipherSuite) -> Self {
         Self::Tls12(s)
     }
 }
 
-#[cfg(feature = "tls12")]
 impl PartialEq for Tls12CipherSuite {
     fn eq(&self, other: &Self) -> bool {
         self.common.suite == other.common.suite
     }
 }
 
-#[cfg(feature = "tls12")]
 impl fmt::Debug for Tls12CipherSuite {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Tls12CipherSuite")
             .field("suite", &self.common.suite)
-            .field("bulk", &self.common.bulk)
             .finish()
     }
 }
@@ -217,9 +100,9 @@ pub(crate) struct ConnectionSecrets {
 
 impl ConnectionSecrets {
     pub(crate) fn from_key_exchange(
-        kx: kx::KeyExchange,
+        kx: Box<dyn crypto::ActiveKeyExchange>,
         peer_pub_key: &[u8],
-        ems_seed: Option<Digest>,
+        ems_seed: Option<hash::Output>,
         randoms: ConnectionRandoms,
         suite: &'static Tls12CipherSuite,
     ) -> Result<Self, Error> {
@@ -237,16 +120,19 @@ impl ConnectionSecrets {
             ),
         };
 
-        kx.complete(peer_pub_key, |secret| {
-            prf::prf(
+        // The API contract for for_key_exchange is that the caller guarantees `label` and `seed`
+        // slice parameters are non-empty.
+        // `label` is guaranteed non-empty because it's assigned from a `&str` above.
+        // `seed.as_ref()` is guaranteed non-empty by documentation on the AsRef impl.
+        ret.suite
+            .prf_provider
+            .for_key_exchange(
                 &mut ret.master_secret,
-                suite.hmac_algorithm,
-                secret,
+                kx,
+                peer_pub_key,
                 label.as_bytes(),
                 seed.as_ref(),
-            );
-            Ok(())
-        })?;
+            )?;
 
         Ok(ret)
     }
@@ -266,31 +152,18 @@ impl ConnectionSecrets {
         ret
     }
 
-    /// Make a `MessageCipherPair` based on the given supported ciphersuite `scs`,
+    /// Make a `MessageCipherPair` based on the given supported ciphersuite `self.suite`,
     /// and the session's `secrets`.
     pub(crate) fn make_cipher_pair(&self, side: Side) -> MessageCipherPair {
-        fn split_key<'a>(
-            key_block: &'a [u8],
-            alg: &'static aead::Algorithm,
-        ) -> (aead::LessSafeKey, &'a [u8]) {
-            // Might panic if the key block is too small.
-            let (key, rest) = key_block.split_at(alg.key_len());
-            // Won't panic because its only prerequisite is that `key` is `alg.key_len()` bytes long.
-            let key = aead::UnboundKey::new(alg, key).unwrap();
-            (aead::LessSafeKey::new(key), rest)
-        }
-
         // Make a key block, and chop it up.
-        // nb. we don't implement any ciphersuites with nonzero mac_key_len.
+        // Note: we don't implement any ciphersuites with nonzero mac_key_len.
         let key_block = self.make_key_block();
+        let shape = self.suite.aead_alg.key_block_shape();
 
-        let suite = self.suite;
-        let scs = &suite.common;
-
-        let (client_write_key, key_block) = split_key(&key_block, scs.aead_algorithm);
-        let (server_write_key, key_block) = split_key(key_block, scs.aead_algorithm);
-        let (client_write_iv, key_block) = key_block.split_at(suite.fixed_iv_len);
-        let (server_write_iv, extra) = key_block.split_at(suite.fixed_iv_len);
+        let (client_write_key, key_block) = key_block.split_at(shape.enc_key_len);
+        let (server_write_key, key_block) = key_block.split_at(shape.enc_key_len);
+        let (client_write_iv, key_block) = key_block.split_at(shape.fixed_iv_len);
+        let (server_write_iv, extra) = key_block.split_at(shape.fixed_iv_len);
 
         let (write_key, write_iv, read_key, read_iv) = match side {
             Side::Client => (
@@ -308,31 +181,27 @@ impl ConnectionSecrets {
         };
 
         (
-            suite
+            self.suite
                 .aead_alg
-                .decrypter(read_key, read_iv),
-            suite
+                .decrypter(AeadKey::new(read_key), read_iv),
+            self.suite
                 .aead_alg
-                .encrypter(write_key, write_iv, extra),
+                .encrypter(AeadKey::new(write_key), write_iv, extra),
         )
     }
 
     fn make_key_block(&self) -> Vec<u8> {
-        let suite = &self.suite;
-        let common = &self.suite.common;
+        let shape = self.suite.aead_alg.key_block_shape();
 
-        let len =
-            (common.aead_algorithm.key_len() + suite.fixed_iv_len) * 2 + suite.explicit_nonce_len;
+        let len = (shape.enc_key_len + shape.fixed_iv_len) * 2 + shape.explicit_nonce_len;
 
-        let mut out = Vec::new();
-        out.resize(len, 0u8);
+        let mut out = vec![0u8; len];
 
         // NOTE: opposite order to above for no good reason.
         // Don't design security protocols on drugs, kids.
         let randoms = join_randoms(&self.randoms.server, &self.randoms.client);
-        prf::prf(
+        self.suite.prf_provider.for_secret(
             &mut out,
-            self.suite.hmac_algorithm,
             &self.master_secret,
             b"key expansion",
             &randoms,
@@ -345,31 +214,28 @@ impl ConnectionSecrets {
         self.suite
     }
 
-    pub(crate) fn get_master_secret(&self) -> Vec<u8> {
-        let mut ret = Vec::new();
-        ret.extend_from_slice(&self.master_secret);
-        ret
+    pub(crate) fn master_secret(&self) -> &[u8] {
+        &self.master_secret[..]
     }
 
-    fn make_verify_data(&self, handshake_hash: &Digest, label: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.resize(12, 0u8);
+    fn make_verify_data(&self, handshake_hash: &hash::Output, label: &[u8]) -> Vec<u8> {
+        let mut out = vec![0u8; 12];
 
-        prf::prf(
+        self.suite.prf_provider.for_secret(
             &mut out,
-            self.suite.hmac_algorithm,
             &self.master_secret,
             label,
             handshake_hash.as_ref(),
         );
+
         out
     }
 
-    pub(crate) fn client_verify_data(&self, handshake_hash: &Digest) -> Vec<u8> {
+    pub(crate) fn client_verify_data(&self, handshake_hash: &hash::Output) -> Vec<u8> {
         self.make_verify_data(handshake_hash, b"client finished")
     }
 
-    pub(crate) fn server_verify_data(&self, handshake_hash: &Digest) -> Vec<u8> {
+    pub(crate) fn server_verify_data(&self, handshake_hash: &hash::Output) -> Vec<u8> {
         self.make_verify_data(handshake_hash, b"server finished")
     }
 
@@ -388,26 +254,59 @@ impl ConnectionSecrets {
             randoms.extend_from_slice(context);
         }
 
-        prf::prf(
-            output,
-            self.suite.hmac_algorithm,
-            &self.master_secret,
-            label,
-            &randoms,
-        )
+        self.suite
+            .prf_provider
+            .for_secret(output, &self.master_secret, label, &randoms);
+    }
+
+    pub(crate) fn extract_secrets(&self, side: Side) -> Result<PartiallyExtractedSecrets, Error> {
+        // Make a key block, and chop it up
+        let key_block = self.make_key_block();
+        let shape = self.suite.aead_alg.key_block_shape();
+
+        let (client_key, key_block) = key_block.split_at(shape.enc_key_len);
+        let (server_key, key_block) = key_block.split_at(shape.enc_key_len);
+        let (client_iv, key_block) = key_block.split_at(shape.fixed_iv_len);
+        let (server_iv, explicit_nonce) = key_block.split_at(shape.fixed_iv_len);
+
+        let client_secrets = self.suite.aead_alg.extract_keys(
+            AeadKey::new(client_key),
+            client_iv,
+            explicit_nonce,
+        )?;
+        let server_secrets = self.suite.aead_alg.extract_keys(
+            AeadKey::new(server_key),
+            server_iv,
+            explicit_nonce,
+        )?;
+
+        let (tx, rx) = match side {
+            Side::Client => (client_secrets, server_secrets),
+            Side::Server => (server_secrets, client_secrets),
+        };
+        Ok(PartiallyExtractedSecrets { tx, rx })
+    }
+}
+
+impl Drop for ConnectionSecrets {
+    fn drop(&mut self) {
+        self.master_secret.zeroize();
     }
 }
 
 enum Seed {
-    Ems(Digest),
+    Ems(hash::Output),
     Randoms([u8; 64]),
 }
 
 impl AsRef<[u8]> for Seed {
+    /// This is guaranteed to return a non-empty slice.
     fn as_ref(&self) -> &[u8] {
         match self {
-            Seed::Ems(seed) => seed.as_ref(),
-            Seed::Randoms(randoms) => randoms.as_ref(),
+            // seed is a hash::Output, which is a fixed, non-zero length array.
+            Self::Ems(seed) => seed.as_ref(),
+            // randoms is a fixed, non-zero length array.
+            Self::Randoms(randoms) => randoms.as_ref(),
         }
     }
 }
@@ -421,44 +320,57 @@ fn join_randoms(first: &[u8; 32], second: &[u8; 32]) -> [u8; 64] {
 
 type MessageCipherPair = (Box<dyn MessageDecrypter>, Box<dyn MessageEncrypter>);
 
-pub(crate) fn decode_ecdh_params<T: Codec>(
+pub(crate) fn decode_kx_params<'a, T: KxDecode<'a>>(
+    kx_algorithm: KeyExchangeAlgorithm,
     common: &mut CommonState,
-    kx_params: &[u8],
+    kx_params: &'a [u8],
 ) -> Result<T, Error> {
-    decode_ecdh_params_::<T>(kx_params).ok_or_else(|| {
-        common.send_fatal_alert(AlertDescription::DecodeError);
-        Error::CorruptMessagePayload(ContentType::Handshake)
-    })
-}
-
-fn decode_ecdh_params_<T: Codec>(kx_params: &[u8]) -> Option<T> {
     let mut rd = Reader::init(kx_params);
-    let ecdh_params = T::read(&mut rd)?;
+    let kx_params = T::decode(&mut rd, kx_algorithm)?;
     match rd.any_left() {
-        false => Some(ecdh_params),
-        true => None,
+        false => Ok(kx_params),
+        true => Err(common.send_fatal_alert(
+            AlertDescription::DecodeError,
+            InvalidMessage::InvalidDhParams,
+        )),
     }
 }
 
 pub(crate) const DOWNGRADE_SENTINEL: [u8; 8] = [0x44, 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44, 0x01];
 
 #[cfg(test)]
+#[macro_rules_attribute::apply(test_for_each_provider)]
 mod tests {
+    use super::provider::kx_group::X25519;
     use super::*;
-    use crate::msgs::handshake::{ClientECDHParams, ServerECDHParams};
+    use crate::common_state::{CommonState, Side};
+    use crate::msgs::handshake::{ServerEcdhParams, ServerKeyExchangeParams};
 
     #[test]
     fn server_ecdhe_remaining_bytes() {
-        let key = kx::KeyExchange::start(&kx::X25519).unwrap();
-        let server_params = ServerECDHParams::new(key.group(), key.pubkey.as_ref());
+        let key = X25519.start().unwrap();
+        let server_params = ServerEcdhParams::new(&*key);
         let mut server_buf = Vec::new();
         server_params.encode(&mut server_buf);
         server_buf.push(34);
-        assert!(decode_ecdh_params_::<ServerECDHParams>(&server_buf).is_none());
+
+        let mut common = CommonState::new(Side::Client);
+        assert!(decode_kx_params::<ServerKeyExchangeParams>(
+            KeyExchangeAlgorithm::ECDHE,
+            &mut common,
+            &server_buf
+        )
+        .is_err());
     }
 
     #[test]
     fn client_ecdhe_invalid() {
-        assert!(decode_ecdh_params_::<ClientECDHParams>(&[34]).is_none());
+        let mut common = CommonState::new(Side::Server);
+        assert!(decode_kx_params::<ServerKeyExchangeParams>(
+            KeyExchangeAlgorithm::ECDHE,
+            &mut common,
+            &[34],
+        )
+        .is_err());
     }
 }
