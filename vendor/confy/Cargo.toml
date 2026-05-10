@@ -9,16 +9,13 @@
 # will likely look very different (and much more reasonable).
 # See Cargo.toml.orig for the original contents.
 
-bin = []
-test = []
-bench = []
-
 [package]
 edition = "2018"
 name = "confy"
 version = "0.4.0-2"
 authors = ["Katharina Fey <kookie@spacekookie.de>"]
 build = false
+autolib = false
 autobins = false
 autoexamples = false
 autotests = false
@@ -28,6 +25,11 @@ documentation = "https://docs.rs/confy"
 readme = "README.md"
 license = "MIT/X11 OR Apache-2.0"
 repository = "https://github.com/rust-cli/confy"
+
+[features]
+default = ["toml_conf"]
+toml_conf = ["toml"]
+yaml_conf = ["serde_yaml"]
 
 [lib]
 name = "confy"
@@ -53,8 +55,3 @@ optional = true
 [dev-dependencies]
 serde_derive = "1.0"
 tempfile = "3.5"
-
-[features]
-default = ["toml_conf"]
-toml_conf = ["toml"]
-yaml_conf = ["serde_yaml"]

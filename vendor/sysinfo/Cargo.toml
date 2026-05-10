@@ -9,8 +9,6 @@
 # will likely look very different (and much more reasonable).
 # See Cargo.toml.orig for the original contents.
 
-bin = []
-
 [package]
 edition = "2018"
 rust-version = "1.65"
@@ -19,6 +17,7 @@ version = "0.29.10"
 authors = ["Guillaume Gomez <guillaume1.gomez@gmail.com>"]
 build = false
 exclude = ["/test-unknown"]
+autolib = false
 autobins = false
 autoexamples = false
 autotests = false
@@ -34,10 +33,8 @@ license = "MIT"
 repository = "https://github.com/GuillaumeGomez/sysinfo"
 
 [package.metadata.docs.rs]
-cargo-args = ["-Zbuild-std"]
-default-target = "x86_64-unknown-linux-gnu"
 features = ["serde"]
-rustdoc-args = ["--generate-link-to-definition"]
+default-target = "x86_64-unknown-linux-gnu"
 targets = [
     "i686-unknown-linux-gnu",
     "x86_64-apple-darwin",
@@ -45,6 +42,17 @@ targets = [
     "i686-pc-windows-msvc",
     "x86_64-unknown-freebsd",
 ]
+cargo-args = ["-Zbuild-std"]
+rustdoc-args = ["--generate-link-to-definition"]
+
+[features]
+apple-app-store = ["apple-sandbox"]
+apple-sandbox = []
+c-interface = []
+debug = ["libc/extra_traits"]
+default = ["multithread"]
+multithread = ["rayon"]
+unknown-ci = []
 
 [lib]
 name = "sysinfo"
@@ -99,15 +107,6 @@ optional = true
 
 [dev-dependencies]
 serde_json = "1.0"
-
-[features]
-apple-app-store = ["apple-sandbox"]
-apple-sandbox = []
-c-interface = []
-debug = ["libc/extra_traits"]
-default = ["multithread"]
-multithread = ["rayon"]
-unknown-ci = []
 
 [target.'cfg(all(target_os = "linux", not(target_os = "android")))'.dev-dependencies]
 tempfile = "3.8"

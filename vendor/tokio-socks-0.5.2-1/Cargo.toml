@@ -9,15 +9,13 @@
 # will likely look very different (and much more reasonable).
 # See Cargo.toml.orig for the original contents.
 
-bin = []
-bench = []
-
 [package]
 edition = "2018"
 name = "tokio-socks"
 version = "0.5.2-1"
 authors = ["Yilin Chen <sticnarf@gmail.com>"]
 build = false
+autolib = false
 autobins = false
 autoexamples = false
 autotests = false
@@ -39,6 +37,12 @@ categories = [
 ]
 license = "MIT"
 repository = "https://github.com/sticnarf/tokio-socks"
+
+[badges.travis-ci]
+repository = "sticnarf/tokio-socks"
+
+[features]
+tor = []
 
 [lib]
 name = "tokio_socks"
@@ -112,9 +116,3 @@ features = [
     "rt-multi-thread",
     "net",
 ]
-
-[features]
-tor = []
-
-[badges.travis-ci]
-repository = "sticnarf/tokio-socks"

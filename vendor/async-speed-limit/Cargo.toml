@@ -9,16 +9,13 @@
 # will likely look very different (and much more reasonable).
 # See Cargo.toml.orig for the original contents.
 
-bin = []
-example = []
-test = []
-
 [package]
 edition = "2018"
 name = "async-speed-limit"
 version = "0.3.1"
 authors = ["The TiKV Project Developers"]
 build = false
+autolib = false
 autobins = false
 autoexamples = false
 autotests = false
@@ -30,6 +27,20 @@ repository = "https://github.com/tikv/async-speed-limit"
 
 [package.metadata.docs.rs]
 all-features = true
+
+[features]
+default = [
+    "futures-io",
+    "fused-future",
+    "standard-clock",
+]
+doc = []
+fused-future = ["futures-core"]
+read-initializer = [
+    "futures-io/unstable",
+    "futures-io/read-initializer",
+]
+standard-clock = ["futures-timer"]
 
 [lib]
 name = "async_speed_limit"
@@ -73,17 +84,3 @@ default-features = false
 [dev-dependencies.tokio]
 version = "1.7"
 features = ["full"]
-
-[features]
-default = [
-    "futures-io",
-    "fused-future",
-    "standard-clock",
-]
-doc = []
-fused-future = ["futures-core"]
-read-initializer = [
-    "futures-io/unstable",
-    "futures-io/read-initializer",
-]
-standard-clock = ["futures-timer"]
