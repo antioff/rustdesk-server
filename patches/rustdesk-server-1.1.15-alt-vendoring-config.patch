@@ -1,8 +1,8 @@
 diff --git a/.cargo/config.toml b/.cargo/config.toml
-index d942d452..a7c0f7f4 100644
+index d942d452..d20c1516 100644
 --- a/.cargo/config.toml
 +++ b/.cargo/config.toml
-@@ -1,8 +1,44 @@
+@@ -1,8 +1,45 @@
 -[target.x86_64-pc-windows-msvc]
 -rustflags = ["-Ctarget-feature=+crt-static"]
 -[target.i686-pc-windows-msvc]
@@ -56,3 +56,4 @@ index d942d452..a7c0f7f4 100644
 +
 +[profile.release]
 +strip = false
++
