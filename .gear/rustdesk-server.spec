@@ -1,6 +1,8 @@
 Name: rustdesk-server
 Version: 1.1.16
-Release: alt1
+# AFALINA: rebuild of the ALT Sisyphus package for p11 (p11 has an older
+# version) with system OpenSSL for HTTP (Patch100). See README-AFALINA.md.
+Release: alt1.afalina1
 
 Summary: RustDesk Server Program
 License: AGPL-3.0
@@ -13,10 +15,14 @@ Source1: vendor.tar
 Source2: hbb_common.tar
 Patch: %name-%version-alt-vendoring-config.patch
 Patch1: %name-%version-alt-hbbs-unit-fix.patch
+# AFALINA: HTTP client (reqwest) uses system OpenSSL via native-tls on Linux
+# too, as upstream already does on Windows and macOS.
+Patch100: %name-%version-afalina-native-tls.patch
 
 BuildRequires: rust-cargo
 BuildRequires: /proc
 BuildRequires: cargo-vendor-checksum
+BuildRequires: libssl-devel pkg-config
 
 %description
 Self-host your own RustDesk server, it is free and open source.
@@ -62,6 +68,10 @@ install -D systemd/rustdesk-hbbs.service -t %buildroot%_unitdir/
 %_logdir/%name
 
 %changelog
+* Fri Dec 18 2026 antioff <nobody@altlinux.org> 1.1.16-alt1.afalina1
+- Rebuild of Sisyphus 1.1.16-alt1 for p11 (AfLinux).
+- HTTP client uses system OpenSSL (native-tls) instead of rustls.
+
 * Sun Nov 15 2026 Anton Kurachenko <srebrov@altlinux.org> 1.1.16-alt1
 - New version 1.1.16.
 

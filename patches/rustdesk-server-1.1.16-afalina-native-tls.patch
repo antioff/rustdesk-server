@@ -1,0 +1,11 @@
+--- a/Cargo.toml	2026-12-18 19:22:03.107703135 +0300
++++ b/Cargo.toml	2026-12-18 19:22:03.120703255 +0300
+@@ -58,7 +58,7 @@
+ reqwest = { git = "https://github.com/rustdesk-org/reqwest", features = ["blocking", "socks", "json", "native-tls", "gzip"], default-features=false }
+ 
+ [target.'cfg(not(any(target_os = "macos", target_os = "windows")))'.dependencies]
+-reqwest = { git = "https://github.com/rustdesk-org/reqwest", features = ["blocking", "socks", "json", "rustls-tls", "rustls-tls-native-roots", "gzip"], default-features=false }
++reqwest = { git = "https://github.com/rustdesk-org/reqwest", features = ["blocking", "socks", "json", "native-tls", "gzip"], default-features=false }
+ 
+ [build-dependencies]
+ hbb_common = { path = "libs/hbb_common" }
