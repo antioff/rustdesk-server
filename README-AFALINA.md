@@ -20,7 +20,7 @@
 rustdesk и платный RustDesk Server Pro. Release выше
 `alt1`, поэтому при сборке образа apt выбирает наш пакет вместо пакета из
 ветки. Когда в p11 придёт версия не старее нашей, форк можно бросить:
-удалить rpm из `~/claude-desktop/repo` и брать пакет из p11.
+удалить rpm из `~/aflinux/repo` и брать пакет из p11.
 
 Ветки ALT (`sisyphus`, `p11`) не трогаем, все правки только в `afalina`.
 
@@ -39,20 +39,20 @@ Windows и macOS, и `Cargo.lock` менять не нужно. Соединен
 ## Сборка и выкладка
 
 ```bash
-cd ~/claude-desktop/git/RPM/rustdesk-server
+cd ~/aflinux/git/RPM/rustdesk-server
 git checkout afalina
-~/claude-desktop/git/RPM/build-gear.sh rustdesk-server
+~/aflinux/git/RPM/build-gear.sh rustdesk-server
 ```
 
-rpm попадает в `~/claude-desktop/repo/x86_64/RPMS.aflinux`, src.rpm в
-`~/claude-desktop/repo/srpm`, индексы пересобираются, ветки и теги уходят
+rpm попадает в `~/aflinux/repo/x86_64/RPMS.aflinux`, src.rpm в
+`~/aflinux/repo/srpm`, индексы пересобираются, ветки и теги уходят
 на GitHub. Вручную:
 
 ```bash
 gear --hasher -- hsh --apt-config=$HOME/apt/apt.conf.p11.x86_64 --no-sisyphus-check ~/hasher_p11
-cp ~/hasher_p11/repo/x86_64/RPMS.hasher/rustdesk-server-*afalina*.rpm ~/claude-desktop/repo/x86_64/RPMS.aflinux/
-cp ~/hasher_p11/repo/SRPMS.hasher/rustdesk-server-*afalina*.src.rpm ~/claude-desktop/repo/srpm/
-genbasedir --bloat --topdir=$HOME/claude-desktop/repo x86_64 aflinux
+cp ~/hasher_p11/repo/x86_64/RPMS.hasher/rustdesk-server-*afalina*.rpm ~/aflinux/repo/x86_64/RPMS.aflinux/
+cp ~/hasher_p11/repo/SRPMS.hasher/rustdesk-server-*afalina*.src.rpm ~/aflinux/repo/srpm/
+genbasedir --bloat --topdir=$HOME/aflinux/repo x86_64 aflinux
 ```
 
 Установка на машине (от root): `apt-get update && apt-get install rustdesk-server`,
@@ -63,7 +63,7 @@ genbasedir --bloat --topdir=$HOME/claude-desktop/repo x86_64 aflinux
 ### Скриптом
 
 ```bash
-cd ~/claude-desktop/git/RPM/rustdesk-server
+cd ~/aflinux/git/RPM/rustdesk-server
 ./update-sources.sh          # проверить релиз на github.com/rustdesk/rustdesk-server
 ./update-sources.sh -c       # то же + сборка и выкладка (build-gear.sh)
 ```
@@ -97,7 +97,7 @@ gear этой версии (тег `<версия>-altN`, там подгото�
    и проверить, что ложатся (`patch -p1 --dry-run`).
 5. В spec: `Version: <версия>`, `Release: alt0.afalina1`, changelog,
    `git add -A && git commit && gear-create-tag`.
-6. `~/claude-desktop/git/RPM/build-gear.sh rustdesk-server`.
+6. `~/aflinux/git/RPM/build-gear.sh rustdesk-server`.
 
 Когда ALT выпустит эту же версию, следующий `./update-sources.sh`
 перейдёт на их тег (Release alt1.afalina1 выше alt0).
@@ -112,7 +112,7 @@ gear этой версии (тег `<версия>-altN`, там подгото�
 3. Запись в changelog:
    `add_changelog -e "- Rebuild of Sisyphus <версия> for p11 (AfLinux)." .gear/rustdesk-server.spec`
 4. `git commit -a && gear-create-tag`
-5. `~/claude-desktop/git/RPM/build-gear.sh rustdesk-server`
+5. `~/aflinux/git/RPM/build-gear.sh rustdesk-server`
 
 ## Что встроено и почему
 
@@ -125,4 +125,4 @@ cargo работает без сети, системных crate-пакетов 
 Репозиторий https://github.com/antioff/rustdesk-server (публичный: AGPL,
 форк gear ALT), remote `github`. Пуш идёт сам в конце каждой
 `build-gear.sh rustdesk-server`; после коммита без сборки:
-`~/claude-desktop/git/RPM/push-github.sh rustdesk-server`.
+`~/aflinux/git/RPM/push-github.sh rustdesk-server`.
