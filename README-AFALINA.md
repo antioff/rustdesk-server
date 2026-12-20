@@ -1,4 +1,4 @@
-# rustdesk-server для AfLinux: последний релиз RustDesk (github.com/rustdesk/rustdesk-server), собранный под p11
+# rustdesk-server для AltLinux: последний релиз RustDesk (github.com/rustdesk/rustdesk-server), собранный под p11
 
 Клон gear-репозитория ALT `https://git.altlinux.org/gears/r/rustdesk-server.git`.
 Ветка **`afalina`** = тег ALT `1.1.16-alt1` (ветка sisyphus) + один наш коммит:
@@ -110,7 +110,7 @@ gear этой версии (тег `<версия>-altN`, там подгото�
    Конфликт в spec: взять spec из тега (`git checkout <тег> -- .gear/rustdesk-server.spec`)
    и заново вписать строку-комментарий AFALINA и `Release: <релиз>.afalina1`.
 3. Запись в changelog:
-   `add_changelog -e "- Rebuild of Sisyphus <версия> for p11 (AfLinux)." .gear/rustdesk-server.spec`
+   `add_changelog -e "- Rebuild of Sisyphus <версия> for p11 (AltLinux)." .gear/rustdesk-server.spec`
 4. `git commit -a && gear-create-tag`
 5. `~/aflinux/git/RPM/build-gear.sh rustdesk-server`
 
