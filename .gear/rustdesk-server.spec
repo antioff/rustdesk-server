@@ -2,7 +2,7 @@ Name: rustdesk-server
 Version: 1.1.16
 # AFALINA: rebuild of the ALT Sisyphus package for p11 (p11 has an older
 # version) with system OpenSSL for HTTP (Patch100). See README-AFALINA.md.
-Release: alt1.afalina1
+Release: alt1.afalina2
 
 Summary: RustDesk Server Program
 License: AGPL-3.0
@@ -18,11 +18,15 @@ Patch1: %name-%version-alt-hbbs-unit-fix.patch
 # AFALINA: HTTP client (reqwest) uses system OpenSSL via native-tls on Linux
 # too, as upstream already does on Windows and macOS.
 Patch100: %name-%version-afalina-native-tls.patch
+# AFALINA: system SQLite instead of the copy inside the libsqlite3-sys crate.
+Patch101: %name-afalina-system-sqlite.patch
 
 BuildRequires: rust-cargo
 BuildRequires: /proc
 BuildRequires: cargo-vendor-checksum
 BuildRequires: libssl-devel pkg-config
+# AFALINA: system libraries instead of the C sources inside the Rust crates
+BuildRequires: libsqlite3-devel libsodium-devel libzstd-devel
 
 %description
 Self-host your own RustDesk server, it is free and open source.
@@ -35,6 +39,9 @@ mv -v hbb_common/* libs/hbb_common
 
 %build
 cargo-vendor-checksum --all
+# AFALINA: libsodium-sys and zstd-sys take the system library through
+# pkg-config (without these variables they build their own static copy)
+export SODIUM_USE_PKG_CONFIG=1 ZSTD_SYS_USE_PKG_CONFIG=1
 cargo build %_smp_mflags --offline --release
 
 %install
@@ -48,6 +55,10 @@ install -D systemd/rustdesk-hbbs.service -t %buildroot%_unitdir/
 
 %check
 #has no tests
+# AFALINA: the server must be linked with the system libraries
+for l in libsqlite3 libsodium libssl; do
+	readelf -d %buildroot%_bindir/hbbs | grep -q "NEEDED.*$l\.so"
+done
 
 %post
 %post_service rustdesk-hbbr
@@ -68,6 +79,10 @@ install -D systemd/rustdesk-hbbs.service -t %buildroot%_unitdir/
 %_logdir/%name
 
 %changelog
+* Tue Dec 22 2026 antioff <nobody@altlinux.org> 1.1.16-alt1.afalina2
+- Use system SQLite, libsodium and zstd instead of the static copies
+  built from the Rust crates.
+
 * Fri Dec 18 2026 antioff <nobody@altlinux.org> 1.1.16-alt1.afalina1
 - Rebuild of Sisyphus 1.1.16-alt1 for p11 (AfLinux).
 - HTTP client uses system OpenSSL (native-tls) instead of rustls.

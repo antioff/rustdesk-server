@@ -1,0 +1,14 @@
+AFALINA: link the system libsqlite3 instead of the copy bundled in
+libsqlite3-sys (only its Rust bindings are still used).
+
+--- a/vendor/sqlx-core/Cargo.toml
++++ b/vendor/sqlx-core/Cargo.toml
+@@ -182,7 +182,7 @@
+ features = [
+     "pkg-config",
+     "vcpkg",
+-    "bundled",
++    "bundled_bindings",
+     "unlock_notify",
+ ]
+ optional = true

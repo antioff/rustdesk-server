@@ -3,14 +3,14 @@
 Клон gear-репозитория ALT `https://git.altlinux.org/gears/r/rustdesk-server.git`.
 Ветка **`afalina`** = тег ALT `1.1.16-alt1` (ветка sisyphus) + один наш коммит:
 
-- `Release: alt1.afalina1` и запись в `%changelog` (spec `.gear/rustdesk-server.spec`);
+- `Release: alt1.afalina2` и запись в `%changelog` (spec `.gear/rustdesk-server.spec`);
 - `patches/rustdesk-server-<версия>-afalina-native-tls.patch` (`Patch100`):
   HTTP-клиент `reqwest` на Linux собирается с `native-tls`, то есть через
   системный OpenSSL (`libssl3`), как upstream уже делает на Windows и
   macOS; в spec добавлены `BuildRequires: libssl-devel pkg-config`;
 - `update-sources.sh` и этот файл.
 
-Кроме TLS своих изменений в программе нет: это последний релиз сервера RustDesk с
+Кроме TLS и системных библиотек («Что встроено и почему») своих изменений в программе нет: это последний релиз сервера RustDesk с
 открытым кодом (1.1.16, июль 2026), собранный по gear ALT (в Sisyphus та
 же версия), потому что в p11 лежит старая (1.1.12-alt1). Remote
 `upstream` = github.com/rustdesk/rustdesk-server, по нему
@@ -117,8 +117,19 @@ gear этой версии (тег `<версия>-altN`, там подгото�
 ## Что встроено и почему
 
 Все библиотеки Rust приходят из `vendor/` (так собирается пакет и в ALT:
-cargo работает без сети, системных crate-пакетов в ALT нет). Других
-встроенных библиотек нет; системные зависимости определяет rpm сам.
+cargo работает без сети, системных crate-пакетов в ALT нет). Библиотеки C,
+исходники которых лежат внутри crate, с `afalina2` берутся из p11
+(проверено 22.12.2026):
+
+- **SQLite**: патч `patches/rustdesk-server-afalina-system-sqlite.patch`
+  (`Patch101`) меняет в `sqlx-core` признак `bundled` на
+  `bundled_bindings`, программа связывается с `libsqlite3`;
+- **libsodium**: `SODIUM_USE_PKG_CONFIG=1` в spec;
+- **zstd**: `ZSTD_SYS_USE_PKG_CONFIG=1` в spec;
+- **OpenSSL**: `Patch100`, см. выше.
+
+`%check` останавливает сборку, если hbbs не связан с системными libsqlite3,
+libsodium и libssl. Системные зависимости определяет rpm сам.
 
 ## Зеркало на GitHub
 
