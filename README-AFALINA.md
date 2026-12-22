@@ -3,14 +3,18 @@
 Клон gear-репозитория ALT `https://git.altlinux.org/gears/r/rustdesk-server.git`.
 Ветка **`afalina`** = тег ALT `1.1.16-alt1` (ветка sisyphus) + один наш коммит:
 
-- `Release: alt1.afalina2` и запись в `%changelog` (spec `.gear/rustdesk-server.spec`);
+- `Release: alt1.afalina3` и запись в `%changelog` (spec `.gear/rustdesk-server.spec`);
 - `patches/rustdesk-server-<версия>-afalina-native-tls.patch` (`Patch100`):
   HTTP-клиент `reqwest` на Linux собирается с `native-tls`, то есть через
   системный OpenSSL (`libssl3`), как upstream уже делает на Windows и
   macOS; в spec добавлены `BuildRequires: libssl-devel pkg-config`;
+- `.gear/rustdesk-server.sysconfig` и `patches/rustdesk-server-afalina-sysconfig.patch`
+  (`Patch102`): адрес ретранслятора, ключ и другие параметры служб берутся из
+  `/etc/sysconfig/rustdesk-server`. В службе ALT был задан ретранслятор
+  `127.0.0.1`, непригодный для клиентов на других машинах;
 - `update-sources.sh` и этот файл.
 
-Кроме TLS и системных библиотек («Что встроено и почему») своих изменений в программе нет: это последний релиз сервера RustDesk с
+Кроме TLS, файла настроек служб и системных библиотек («Что встроено и почему») своих изменений в программе нет: это последний релиз сервера RustDesk с
 открытым кодом (1.1.16, июль 2026), собранный по gear ALT (в Sisyphus та
 же версия), потому что в p11 лежит старая (1.1.12-alt1). Remote
 `upstream` = github.com/rustdesk/rustdesk-server, по нему
@@ -60,22 +64,37 @@ systemctl enable --now rustdesk-hbbs rustdesk-hbbr
 
 ### Настройка
 
-**Обязательно укажите адрес ретранслятора.** Служба из пакета запускает
-`hbbs -r 127.0.0.1`: клиентам на других машинах такой адрес не подходит. Задать
-свой и заодно требовать ключ (от root): `systemctl edit rustdesk-hbbs`
+Параметры обеих служб лежат в `/etc/sysconfig/rustdesk-server`:
+
+| Параметр | По умолчанию | Что задаёт |
+|---|---|---|
+| `RELAY_SERVERS` | пусто | адрес ретранслятора, который `hbbs` сообщает клиентам; несколько через запятую |
+| `KEY` | пусто | `_`: пускать только клиентов с открытым ключом сервера, действует на `hbbs` и `hbbr` |
+| `HBBS_OPTS`, `HBBR_OPTS` | пусто | дополнительные ключи запуска |
+| `ALWAYS_USE_RELAY` | не задан | `Y`: всегда через ретранслятор |
+| `LIMIT_SPEED`, `TOTAL_BANDWIDTH`, `SINGLE_BANDWIDTH` | не заданы | ограничения скорости `hbbr`, Мбит/с |
+
+Без `RELAY_SERVERS` сервер ведёт себя как исходная программа: адрес не
+сообщает, и клиент берёт ретранслятор из своих настроек, а если там пусто, то с
+того же адреса, что и сервер ID. Если `hbbs` и `hbbr` стоят на одной машине,
+этого обычно достаточно. Адрес нужен, когда ретранслятор на другой машине.
+
+Пример (от root), затем перезапуск:
 
 ```ini
-[Service]
-ExecStart=
-ExecStart=/usr/bin/hbbs -r АДРЕС_СЕРВЕРА -k _
+RELAY_SERVERS="АДРЕС_СЕРВЕРА"
+KEY="_"
 ```
 
 ```bash
-systemctl restart rustdesk-hbbs
+systemctl restart rustdesk-hbbs rustdesk-hbbr
 ```
 
-`-k _` пускает только клиентов с правильным открытым ключом. Без него ключ
-создаётся, но не требуется. Тот же ключ `-k _` можно задать и для `hbbr`.
+Не пишите сюда `127.0.0.1`. При пустом `KEY` ключ создаётся, но не требуется: так
+служба настроена в ALT. Исходная программа, запущенная без `-k`, требует ключ.
+При обновлении пакета файл с вашими правками сохраняется. Если вы раньше меняли
+запуск через `systemctl edit rustdesk-hbbs`, эта правка тоже продолжает
+действовать, и параметры `RELAY_SERVERS`, `KEY`, `HBBS_OPTS` она перекрывает.
 
 Порты:
 
@@ -88,17 +107,15 @@ systemctl restart rustdesk-hbbs
 
 | Файл | Что в нём |
 |---|---|
+| `/etc/sysconfig/rustdesk-server` | настройки служб |
 | `/var/lib/rustdesk-server/id_ed25519` | секретный ключ сервера: беречь, копировать в резервную копию |
 | `/var/lib/rustdesk-server/id_ed25519.pub` | открытый ключ для клиентов |
 | `/var/log/rustdesk-server` | журналы `hbbs` и `hbbr` |
 
-Переменные окружения для службы: `ALWAYS_USE_RELAY=Y` (всегда через
-ретранслятор), `LIMIT_SPEED`, `TOTAL_BANDWIDTH`, `SINGLE_BANDWIDTH` (ограничения
-скорости `hbbr`).
-
 ### Как пользоваться
 
-1. Поставить, задать адрес, включить службы, открыть порты.
+1. Поставить, при необходимости задать `RELAY_SERVERS` и `KEY`, включить службы,
+   открыть порты.
 2. Прочитать открытый ключ.
 3. На клиентах: Настройки → Сеть → ID/Ретранслятор, вписать адрес и ключ.
 4. Внизу окна клиента должно быть «Готово».
@@ -127,16 +144,21 @@ systemctl status rustdesk-hbbs rustdesk-hbbr       # состояние
 systemctl restart rustdesk-hbbs rustdesk-hbbr      # перезапуск
 tail -f /var/log/rustdesk-server/hbbs.log          # журнал сервера ID
 ss -lntup | grep -E 'hbbs|hbbr'                    # какие порты слушает
-systemctl cat rustdesk-hbbs                        # с какими ключами запущен
+grep -v '^#' /etc/sysconfig/rustdesk-server        # настройки служб
+ps -o args= -C hbbs,hbbr                           # с какими ключами запущены
 rustdesk-utils genkeypair                          # новая пара ключей
 ```
 
-Клиенты видят друг друга, но не соединяются: проверьте адрес в `-r` и порт 21117.
+Клиенты видят друг друга, но не соединяются: проверьте `RELAY_SERVERS`,
+адрес ретранслятора в клиенте и порт 21117.
 Ошибка «Key mismatch»: на клиенте не тот открытый ключ.
 
 ### Что проверено
 
 Ключи программ, порты, пути и содержимое служб сверены с пакетом и справкой.
+В виртуальной машине 22.12.2026 проверены установка и обновление с `afalina2`:
+службы остаются включёнными, ключ сервера, файл настроек и правка через
+`systemctl edit` сохраняются, `RELAY_SERVERS`, `KEY` и `HBBS_OPTS` действуют.
 Соединение клиентов через сервер при подготовке описания не проверялось.
 
 ## Сборка и выкладка

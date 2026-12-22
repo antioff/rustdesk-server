@@ -1,0 +1,28 @@
+AFALINA: options of both services come from /etc/sysconfig/rustdesk-server.
+The ALT unit told every client to use the relay 127.0.0.1.
+
+--- a/systemd/rustdesk-hbbr.service
++++ b/systemd/rustdesk-hbbr.service
+@@ -5,7 +5,8 @@
+ [Service]
+ Type=simple
+ LimitNOFILE=1000000
+-ExecStart=/usr/bin/hbbr
++EnvironmentFile=-/etc/sysconfig/rustdesk-server
++ExecStart=/usr/bin/hbbr $HBBR_OPTS
+ WorkingDirectory=/var/lib/rustdesk-server/
+ User=
+ Group=
+--- a/systemd/rustdesk-hbbs.service
++++ b/systemd/rustdesk-hbbs.service
+@@ -5,7 +5,9 @@
+ [Service]
+ Type=simple
+ LimitNOFILE=1000000
+-ExecStart=/usr/bin/hbbs -r 127.0.0.1 -k ""
++# empty RELAY_SERVERS: start without -r, as upstream does
++EnvironmentFile=-/etc/sysconfig/rustdesk-server
++ExecStart=/bin/sh -c 'exec /usr/bin/hbbs $${RELAY_SERVERS:+-r "$$RELAY_SERVERS"} -k "$$KEY" $$HBBS_OPTS'
+ WorkingDirectory=/var/lib/rustdesk-server/
+ User=
+ Group=

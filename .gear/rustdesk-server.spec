@@ -2,7 +2,7 @@ Name: rustdesk-server
 Version: 1.1.16
 # AFALINA: rebuild of the ALT Sisyphus package for p11 (p11 has an older
 # version) with system OpenSSL for HTTP (Patch100). See README-AFALINA.md.
-Release: alt1.afalina2
+Release: alt1.afalina3
 
 Summary: RustDesk Server Program
 License: AGPL-3.0
@@ -13,6 +13,8 @@ Vcs: https://github.com/rustdesk/rustdesk-server.git
 Source: %name-%version.tar
 Source1: vendor.tar
 Source2: hbb_common.tar
+# AFALINA: options of the services
+Source3: %name.sysconfig
 Patch: %name-%version-alt-vendoring-config.patch
 Patch1: %name-%version-alt-hbbs-unit-fix.patch
 # AFALINA: HTTP client (reqwest) uses system OpenSSL via native-tls on Linux
@@ -20,6 +22,8 @@ Patch1: %name-%version-alt-hbbs-unit-fix.patch
 Patch100: %name-%version-afalina-native-tls.patch
 # AFALINA: system SQLite instead of the copy inside the libsqlite3-sys crate.
 Patch101: %name-afalina-system-sqlite.patch
+# AFALINA: relay address and key from /etc/sysconfig instead of -r 127.0.0.1
+Patch102: %name-afalina-sysconfig.patch
 
 BuildRequires: rust-cargo
 BuildRequires: /proc
@@ -52,6 +56,7 @@ install -D target/release/hbbs -t %buildroot%_bindir/
 install -D target/release/rustdesk-utils -t %buildroot%_bindir/
 install -D systemd/rustdesk-hbbr.service -t %buildroot%_unitdir/
 install -D systemd/rustdesk-hbbs.service -t %buildroot%_unitdir/
+install -Dpm 644 %SOURCE3 %buildroot%_sysconfdir/sysconfig/%name
 
 %check
 #has no tests
@@ -75,10 +80,15 @@ done
 %_bindir/rustdesk-utils
 %_unitdir/rustdesk-hbbs.service
 %_unitdir/rustdesk-hbbr.service
+%config(noreplace) %_sysconfdir/sysconfig/%name
 %_sharedstatedir/%name
 %_logdir/%name
 
 %changelog
+* Tue Dec 22 2026 antioff <nobody@altlinux.org> 1.1.16-alt1.afalina3
+- Services read /etc/sysconfig/rustdesk-server: relay address, key and
+  other options. The relay 127.0.0.1 is no longer sent to the clients.
+
 * Tue Dec 22 2026 antioff <nobody@altlinux.org> 1.1.16-alt1.afalina2
 - Use system SQLite, libsodium and zstd instead of the static copies
   built from the Rust crates.
